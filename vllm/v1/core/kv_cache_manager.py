@@ -20,6 +20,7 @@ from vllm.v1.core.boundary_checkpoint import (
     BoundaryCheckpointCache,
     BoundaryCheckpointKind,
     boundary_checkpoint_slots,
+    boundary_checkpoint_written_slots,
     checkpoint_end_allowed,
 )
 from vllm.v1.core.kv_cache_coordinator import (
@@ -184,6 +185,7 @@ class KVCacheManager:
         watermark: float = 0.0,
         enable_mamba_fine_grained_prefix_cache: bool = False,
         enable_boundary_checkpoints: bool = False,
+        boundary_checkpoint_slot_allocation: Literal["full", "written"] = "full",
         num_lookahead_tokens: int = 0,
     ) -> None:
         self.max_model_len = max_model_len
@@ -268,6 +270,9 @@ class KVCacheManager:
             if enable_boundary_checkpoints and enable_caching
             else None
         )
+        # "written" gives staging block ids only to the endpoints a restored
+        # prefix leaves to write; "full" gives every publishable endpoint one.
+        self.boundary_checkpoint_slot_allocation = boundary_checkpoint_slot_allocation
         self._boundary_imports: set[int] = set()
         self._boundary_import_admissions: dict[str, _BoundaryImportAdmission] = {}
         self._boundary_import_waiters: dict[str, _BoundaryImportWaiter] = {}
@@ -740,8 +745,11 @@ class KVCacheManager:
         ):
             width = self.num_kv_cache_groups + 1
             slots = boundary_checkpoint_slots(request)
+            if self.boundary_checkpoint_slot_allocation == "written":
+                slots = boundary_checkpoint_written_slots(request)
             allocation = self.block_pool.get_new_blocks(len(slots) * width)
             self._boundary_allocations[request.request_id] = allocation
+            request.boundary_checkpoint_slots = slots
             by_slot = {
                 slot: tuple(
                     block.block_id
@@ -805,6 +813,7 @@ class KVCacheManager:
             blocks.extend(self.block_pool.blocks[i] for i in reader.dependencies)
         request.boundary_checkpoint = None
         request.boundary_checkpoint_blocks = None
+        request.boundary_checkpoint_slots = ()
         return blocks
 
     def publish_boundary_checkpoint(
@@ -842,7 +851,7 @@ class KVCacheManager:
             slot = PREFILL_TAIL_CHECKPOINT_SLOT
         else:
             return None
-        if slot >= len(allocation):
+        if slot not in request.boundary_checkpoint_slots:
             return None
         grouped_blocks = []
         for group_id, manager in enumerate(self.coordinator.single_type_managers):

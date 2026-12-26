@@ -43,7 +43,7 @@ def compute_share_fixture_options(share: float | None) -> dict[str, Any]:
     return options
 
 
-def manager(dcp=1, num_blocks=128):
+def manager(dcp=1, num_blocks=128, **kwargs):
     attention = MLAAttentionSpec(
         block_size=64,
         num_kv_heads=1,
@@ -73,6 +73,7 @@ def manager(dcp=1, num_blocks=128):
         scheduler_block_size=64,
         hash_block_size=16,
         enable_boundary_checkpoints=True,
+        **kwargs,
     )
 
 
@@ -526,8 +527,15 @@ def test_pending_copy_pins_survive_reader_release_and_id_reuse(action):
     req = request("reused-id")
     assert restore(cache, req) is not None
     drain(cache)
-    assert len(req.boundary_checkpoint_blocks) == 3
-    assert all(i > 0 for slot in req.boundary_checkpoint_blocks for i in slot)
+    # The allocation is the request's written endpoints: under the default
+    # policy that is prompt, response and instruction, and a policy that
+    # skips endpoints the hit already covers drops the covered ones.
+    assert len(req.boundary_checkpoint_blocks) == max(req.boundary_checkpoint_slots) + 1
+    assert all(
+        i > 0
+        for slot in req.boundary_checkpoint_slots
+        for i in req.boundary_checkpoint_blocks[slot]
+    )
     old = cache._boundary_readers[req.request_id]
     new = replace(old, checkpoint_id=cache.boundary_checkpoints.next_id())
     cache.boundary_checkpoints.stage(req, new, num_ranks=2)
@@ -545,7 +553,9 @@ def test_pending_copy_pins_survive_reader_release_and_id_reuse(action):
     assert cache.block_pool.get_num_free_blocks() == 127
     reused = request("reused-id")
     assert restore(cache, reused) is not None
-    assert len(cache._boundary_allocations[reused.request_id]) == 15
+    assert len(cache._boundary_allocations[reused.request_id]) == len(
+        reused.boundary_checkpoint_slots
+    ) * (cache.num_kv_cache_groups + 1)
     drain(cache)
     cache.free(reused)
     assert cache.block_pool.get_num_free_blocks() == 127

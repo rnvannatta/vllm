@@ -216,6 +216,10 @@ class Request:
         self.use_boundary_checkpoints = False
         self.boundary_checkpoint: BoundaryCheckpoint | None = None
         self.boundary_checkpoint_blocks: tuple[tuple[int, ...], ...] | None = None
+        # Slot ids that own staging block ids in boundary_checkpoint_blocks.
+        # A restored prefix can already cover an endpoint, which drops that
+        # slot from the allocation instead of holding its pages unused.
+        self.boundary_checkpoint_slots: tuple[int, ...] = ()
 
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted

@@ -61,6 +61,7 @@ CacheDType = Literal[
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 MambaCacheMode = Literal["all", "align", "none"]
 RecurrentCheckpointPolicy = Literal["auto", "aligned", "request_boundaries"]
+RecurrentCheckpointSlotAllocation = Literal["full", "written"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 
@@ -172,6 +173,13 @@ class CacheConfig:
     request boundaries for supported configurations and aligned retention
     otherwise. Temporary speculative rollback state is independent of this
     policy."""
+    recurrent_checkpoint_slot_allocation: RecurrentCheckpointSlotAllocation = "full"
+    """Which request-boundary endpoints get staging block ids at admission.
+    ``full`` allocates every endpoint the request can publish. ``written``
+    allocates only the endpoints a restored prefix leaves to write: an endpoint
+    at or below the restored prefix is marked seen and never captured, so its
+    staging pages would be held for the whole request and returned unused.
+    Applies only to request-boundary checkpoints."""
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
@@ -292,6 +300,7 @@ class CacheConfig:
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
             "recurrent_checkpoint_policy",
+            "recurrent_checkpoint_slot_allocation",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_fine_grained_prefix_cache",

@@ -114,6 +114,29 @@ def boundary_checkpoint_slots(request: Request) -> tuple[int, ...]:
     return slots
 
 
+def boundary_checkpoint_written_slots(request: Request) -> tuple[int, ...]:
+    """Endpoints that this request's restored prefix leaves for the worker.
+
+    An endpoint at or below the restored prefix is marked seen at admission
+    (``BoundaryCheckpointState.add_request``), so the capture kernels never
+    write it. Its staging block ids would be held for the whole request and
+    freed unused. The response endpoint lies beyond the prompt, so a hit
+    never covers it.
+    """
+    checkpoint = request.boundary_checkpoint
+    hit = checkpoint.num_tokens if checkpoint is not None else 0
+    endpoint = {
+        PROMPT_CHECKPOINT_SLOT: request.num_prompt_tokens,
+        INSTRUCTION_CHECKPOINT_SLOT: request.recurrent_instruction_boundary,
+        PREFILL_TAIL_CHECKPOINT_SLOT: request.recurrent_prefill_tail_boundary,
+    }
+    return tuple(
+        slot
+        for slot in boundary_checkpoint_slots(request)
+        if slot == RESPONSE_CHECKPOINT_SLOT or (endpoint[slot] or 0) > hit
+    )
+
+
 @dataclass(frozen=True)
 class BoundaryCheckpoint:
     checkpoint_id: int

@@ -201,6 +201,10 @@ def _copy_auxiliary_state_kernel(
         + (slot * NUM_CAPTURES + kind) * (NUM_GROUPS + 1)
         + NUM_GROUPS
     )
+    # A slot without staging block ids is never captured; refuse to write the
+    # null block if that invariant ever breaks.
+    if block <= 0:
+        return
     if state < NUM_STATES:
         base = tl.load(metadata_ptr + state * 4)
         stride = tl.load(metadata_ptr + state * 4 + 1)
@@ -286,6 +290,10 @@ def _copy_attention_tails_kernel(
     destination_block = tl.load(
         destination_blocks_ptr + (slot * NUM_CAPTURES + kind) * (NUM_GROUPS + 1) + group
     )
+    # A slot without staging block ids is never captured; refuse to write the
+    # null block if that invariant ever breaks.
+    if destination_block <= 0:
+        return
     source = (base + source_block.to(tl.int64) * stride).to(tl.pointer_type(tl.uint8))
     destination = (base + destination_block.to(tl.int64) * stride).to(
         tl.pointer_type(tl.uint8)
