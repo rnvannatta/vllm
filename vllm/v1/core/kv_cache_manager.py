@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.boundary_checkpoint import (
     INSTRUCTION_CHECKPOINT_SLOT,
+    NUM_BOUNDARY_CHECKPOINT_SLOTS,
     PREFILL_TAIL_CHECKPOINT_SLOT,
     PROMPT_CHECKPOINT_SLOT,
     RESPONSE_CHECKPOINT_SLOT,
@@ -20,7 +21,6 @@ from vllm.v1.core.boundary_checkpoint import (
     BoundaryCheckpointCache,
     BoundaryCheckpointKind,
     boundary_checkpoint_slots,
-    boundary_checkpoint_written_slots,
     checkpoint_end_allowed,
 )
 from vllm.v1.core.kv_cache_coordinator import (
@@ -185,7 +185,11 @@ class KVCacheManager:
         watermark: float = 0.0,
         enable_mamba_fine_grained_prefix_cache: bool = False,
         enable_boundary_checkpoints: bool = False,
-        boundary_checkpoint_slot_allocation: Literal["full", "written"] = "full",
+        boundary_checkpoint_slot_allocation: Literal[
+            "full", "written", "response"
+        ] = "full",
+        recurrent_checkpoint_response_source: Literal["staged", "live"] = "staged",
+        kda_state_recovery: bool = False,
         num_lookahead_tokens: int = 0,
     ) -> None:
         self.max_model_len = max_model_len
@@ -273,6 +277,20 @@ class KVCacheManager:
         # "written" gives staging block ids only to the endpoints a restored
         # prefix leaves to write; "full" gives every publishable endpoint one.
         self.boundary_checkpoint_slot_allocation = boundary_checkpoint_slot_allocation
+        # "live" publishes the reply endpoint from the request's own running
+        # state page at finish instead of copying it into staging pages. That
+        # page holds the committed endpoint only when speculative state
+        # recovery commits accepted tokens into it during postprocessing.
+        self.recurrent_checkpoint_response_source = (
+            recurrent_checkpoint_response_source
+        )
+        self.kda_state_recovery = kda_state_recovery
+        assert (
+            recurrent_checkpoint_response_source != "live" or kda_state_recovery
+        ), (
+            "A live response endpoint needs speculative state recovery: without "
+            "it the running state page is not the committed endpoint"
+        )
         self._boundary_imports: set[int] = set()
         self._boundary_import_admissions: dict[str, _BoundaryImportAdmission] = {}
         self._boundary_import_waiters: dict[str, _BoundaryImportWaiter] = {}
@@ -744,10 +762,19 @@ class KVCacheManager:
             request.request_id not in self._boundary_allocations
         ):
             width = self.num_kv_cache_groups + 1
-            slots = boundary_checkpoint_slots(request)
-            if self.boundary_checkpoint_slot_allocation == "written":
-                slots = boundary_checkpoint_written_slots(request)
+            slots = self._staged_boundary_slots(request)
             allocation = self.block_pool.get_new_blocks(len(slots) * width)
+            logger.info(
+                "boundary allocate %s slots=%s blocks=%d hit=%d",
+                request.request_id,
+                slots,
+                len(allocation),
+                request.boundary_checkpoint.num_tokens
+                if request.boundary_checkpoint is not None
+                else 0,
+            )
+            # The empty list is the "already decided" marker, so a live response
+            # endpoint is not re-reserved on every step.
             self._boundary_allocations[request.request_id] = allocation
             request.boundary_checkpoint_slots = slots
             by_slot = {
@@ -757,8 +784,15 @@ class KVCacheManager:
                 )
                 for index, slot in enumerate(slots)
             }
+            # A live response endpoint still needs the worker's capture table,
+            # because the endpoint's *position* comes from the sampling kernel.
+            # Its destinations are the null block, so the capture kernels write
+            # nothing and only the token signal comes back.
+            table_slots = (
+                range(max(slots) + 1) if slots else range(NUM_BOUNDARY_CHECKPOINT_SLOTS)
+            )
             request.boundary_checkpoint_blocks = tuple(
-                by_slot.get(slot, (0,) * width) for slot in range(max(slots) + 1)
+                by_slot.get(slot, (0,) * width) for slot in table_slots
             )
 
         admission = self._boundary_import_admissions.get(request.request_id)
@@ -851,34 +885,82 @@ class KVCacheManager:
             slot = PREFILL_TAIL_CHECKPOINT_SLOT
         else:
             return None
-        if slot not in request.boundary_checkpoint_slots:
+        if slot in request.boundary_checkpoint_slots:
+            return self._publish_staged_checkpoint(
+                request, num_tokens, kind, slot, allocation
+            )
+        if kind == "response" and self.recurrent_checkpoint_response_source == "live":
+            return self._publish_live_response(request, num_tokens)
+        return None
+
+    def _boundary_group_tail(
+        self, request: Request, manager: SingleTypeKVCacheManager, num_tokens: int
+    ) -> list[int] | None:
+        """Live block ids below the endpoint page, in one group.
+
+        Recurrent groups keep only their endpoint state, so every interior
+        position is the null block. Attention groups keep the pages a reader
+        needs to replay the final row; a sliding-window group can legitimately
+        have evicted its leading pages, so holes are rejected only inside that
+        reachable range.
+        """
+        count = cdiv(num_tokens, manager.block_size)
+        if all(
+            isinstance(spec, MambaSpec)
+            for spec in iter_layer_specs(manager.kv_cache_spec)
+        ):
+            return [0] * (count - 1)
+        skipped = min(
+            manager.get_num_skipped_tokens(num_tokens - 1) // manager.block_size,
+            count - 1,
+        )
+        tail = [
+            block.block_id
+            for block in manager.req_to_blocks[request.request_id][
+                skipped : count - 1
+            ]
+        ]
+        if len(tail) != count - 1 - skipped or 0 in tail:
             return None
+        return [0] * skipped + tail
+
+    def _live_endpoint_block(
+        self, request: Request, manager: SingleTypeKVCacheManager, num_tokens: int
+    ) -> int | None:
+        """The block a finished request's committed endpoint state sits in.
+
+        ``BoundaryCheckpointState.add_request`` and the align postprocess index
+        the running recurrent state as ``(computed - 1) // block_size``, and
+        under speculative state recovery the accepted tokens are committed
+        into that page during postprocessing. A null page means the state was
+        never materialized there (a skipped interior position), which a reader
+        would restore as garbage, so it is refused.
+        """
+        blocks = manager.req_to_blocks[request.request_id]
+        index = cdiv(num_tokens, manager.block_size) - 1
+        if not 0 <= index < len(blocks):
+            return None
+        block = blocks[index]
+        if block.is_null or block.ref_cnt == 0:
+            return None
+        return block.block_id
+
+    def _publish_staged_checkpoint(
+        self,
+        request: Request,
+        num_tokens: int,
+        kind: BoundaryCheckpointKind,
+        slot: int,
+        allocation: tuple[tuple[int, ...], ...],
+    ) -> BoundaryCheckpoint | None:
+        """Publish an endpoint whose state a worker copied into staging pages."""
+        cache = self.boundary_checkpoints
+        assert cache is not None
         grouped_blocks = []
         for group_id, manager in enumerate(self.coordinator.single_type_managers):
-            count = cdiv(num_tokens, manager.block_size)
-            if all(
-                isinstance(spec, MambaSpec)
-                for spec in iter_layer_specs(manager.kv_cache_spec)
-            ):
-                blocks = [0] * (count - 1)
-            else:
-                # A sliding-window group can legitimately evict its leading
-                # pages. Retain the window required to replay the final row,
-                # and reject holes only inside that reachable range.
-                skipped = min(
-                    manager.get_num_skipped_tokens(num_tokens - 1)
-                    // manager.block_size,
-                    count - 1,
-                )
-                tail = [
-                    block.block_id
-                    for block in manager.req_to_blocks[request.request_id][
-                        skipped : count - 1
-                    ]
-                ]
-                if len(tail) != count - 1 - skipped or 0 in tail:
-                    return None
-                blocks = [0] * skipped + tail
+            blocks = self._boundary_group_tail(request, manager, num_tokens)
+            if blocks is None:
+                return None
             blocks.append(allocation[slot][group_id])
             grouped_blocks.append(tuple(blocks))
         checkpoint = BoundaryCheckpoint(
@@ -888,6 +970,59 @@ class KVCacheManager:
             (allocation[slot][-1],),
             draft_prefix_len=max(num_tokens - 1, 0) if self.use_eagle else num_tokens,
             kind=kind,
+        )
+        logger.info(
+            "boundary publish %s kind=%s tokens=%d dependencies=%d staged=true",
+            request.request_id,
+            kind,
+            num_tokens,
+            len(checkpoint.dependencies),
+        )
+        cache.stage(request, checkpoint, num_ranks=1)
+        cache.acknowledge(checkpoint.checkpoint_id, 0)
+        return checkpoint
+
+    def _publish_live_response(
+        self, request: Request, num_tokens: int
+    ) -> BoundaryCheckpoint | None:
+        """Publish the reply endpoint from the pages the request already holds.
+
+        Nothing is allocated at admission and nothing is copied: the request's
+        running state page is the endpoint, and it stops being mutated because
+        the request is finished. The auxiliary page is not reproducible after
+        the step that produced it, so it is omitted and a reader replays the one
+        token an ordinary prefix-cache hit replays.
+
+        The page is indexed from ``num_tokens``, the endpoint the sampling kernel
+        reported, not from ``request.num_computed_tokens``: that counter also
+        carries output placeholders for tokens the engine has scheduled but not
+        yet committed.
+        """
+        cache = self.boundary_checkpoints
+        assert cache is not None
+        grouped_blocks = []
+        for manager in self.coordinator.single_type_managers:
+            blocks = self._boundary_group_tail(request, manager, num_tokens)
+            if blocks is None:
+                return None
+            endpoint = self._live_endpoint_block(request, manager, num_tokens)
+            if endpoint is None:
+                return None
+            blocks.append(endpoint)
+            grouped_blocks.append(tuple(blocks))
+        checkpoint = BoundaryCheckpoint(
+            cache.next_id(),
+            num_tokens,
+            tuple(grouped_blocks),
+            (),
+            draft_prefix_len=max(num_tokens - 1, 0) if self.use_eagle else num_tokens,
+            kind="response",
+        )
+        logger.info(
+            "boundary publish %s kind=response tokens=%d dependencies=%d staged=false",
+            request.request_id,
+            num_tokens,
+            len(checkpoint.dependencies),
         )
         cache.stage(request, checkpoint, num_ranks=1)
         cache.acknowledge(checkpoint.checkpoint_id, 0)
@@ -1280,10 +1415,25 @@ class KVCacheManager:
             needed += len(self._boundary_replay_managers(prefix))
         return needed
 
+    def _staged_boundary_slots(self, request: Request) -> tuple[int, ...]:
+        """Endpoints that get staging block ids for this request.
+
+        A live response endpoint is published from the request's own state page
+        at finish, so it is never staged.
+        """
+        slots = boundary_checkpoint_slots(
+            request, self.boundary_checkpoint_slot_allocation
+        )
+        if self.recurrent_checkpoint_response_source == "live":
+            slots = tuple(slot for slot in slots if slot != RESPONSE_CHECKPOINT_SLOT)
+        return slots
+
     def _boundary_capture_blocks(self, request: Request) -> int:
         if request.request_id in self._boundary_allocations:
             return 0
-        return len(boundary_checkpoint_slots(request)) * (self.num_kv_cache_groups + 1)
+        return len(self._staged_boundary_slots(request)) * (
+            self.num_kv_cache_groups + 1
+        )
 
     def _boundary_replay_managers(self, prefix: int) -> list[SingleTypeKVCacheManager]:
         return [

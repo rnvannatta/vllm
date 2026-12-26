@@ -1898,8 +1898,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ):
                 for new_req in scheduler_output.scheduled_new_reqs:
                     checkpoint = new_req.boundary_checkpoint
+                    # A reply endpoint published from the request's own state
+                    # page carries no auxiliary page, so the draft is replayed
+                    # from the recomputed token instead of a stored row.
                     if (
                         checkpoint is not None
+                        and checkpoint.auxiliary_block_ids
                         and not scheduler_output.boundary_logits_only
                     ):
                         assert new_req.prefill_token_ids is not None

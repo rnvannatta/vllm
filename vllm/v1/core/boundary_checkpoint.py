@@ -104,14 +104,33 @@ def get_prefill_tail_checkpoint_position(
     return position if position > (instruction_boundary or 0) else None
 
 
-def boundary_checkpoint_slots(request: Request) -> tuple[int, ...]:
-    """Allocate only the endpoints that this request can publish."""
+def _publishable_slots(request: Request) -> tuple[int, ...]:
+    """Every endpoint this request can publish, in allocation order."""
     slots: tuple[int, ...] = (PROMPT_CHECKPOINT_SLOT, RESPONSE_CHECKPOINT_SLOT)
     if request.recurrent_instruction_boundary is not None:
         slots += (INSTRUCTION_CHECKPOINT_SLOT,)
     if request.recurrent_prefill_tail_boundary is not None:
         slots += (PREFILL_TAIL_CHECKPOINT_SLOT,)
     return slots
+
+
+def boundary_checkpoint_slots(
+    request: Request, allocation: str = "full"
+) -> tuple[int, ...]:
+    """Endpoints that get staging block ids at admission.
+
+    ``response`` is the one endpoint every turn resumes from: a second turn's
+    prompt is the previous prompt plus the reply plus the new message, so the
+    reply end covers it while the instruction, the prompt end and the prefill
+    tail do not. Dropping those three costs a regenerate the reply-end fallback
+    and a shared system prompt one cold prefill per conversation, and takes
+    every request to ``groups + 1`` staging block ids at any context length.
+    """
+    if allocation == "response":
+        return (RESPONSE_CHECKPOINT_SLOT,)
+    if allocation == "written":
+        return boundary_checkpoint_written_slots(request)
+    return _publishable_slots(request)
 
 
 def boundary_checkpoint_written_slots(request: Request) -> tuple[int, ...]:
@@ -132,7 +151,7 @@ def boundary_checkpoint_written_slots(request: Request) -> tuple[int, ...]:
     }
     return tuple(
         slot
-        for slot in boundary_checkpoint_slots(request)
+        for slot in _publishable_slots(request)
         if slot == RESPONSE_CHECKPOINT_SLOT or (endpoint[slot] or 0) > hit
     )
 

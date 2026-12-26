@@ -61,7 +61,8 @@ CacheDType = Literal[
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 MambaCacheMode = Literal["all", "align", "none"]
 RecurrentCheckpointPolicy = Literal["auto", "aligned", "request_boundaries"]
-RecurrentCheckpointSlotAllocation = Literal["full", "written"]
+RecurrentCheckpointSlotAllocation = Literal["full", "written", "response"]
+RecurrentCheckpointResponseSource = Literal["staged", "live"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 
@@ -179,7 +180,17 @@ class CacheConfig:
     allocates only the endpoints a restored prefix leaves to write: an endpoint
     at or below the restored prefix is marked seen and never captured, so its
     staging pages would be held for the whole request and returned unused.
-    Applies only to request-boundary checkpoints."""
+    ``response`` keeps only the reply end, the one position every turn of every
+    conversation resumes from. Applies only to request-boundary checkpoints."""
+    recurrent_checkpoint_response_source: RecurrentCheckpointResponseSource = "staged"
+    """Where the reply endpoint's recurrent pages come from. ``staged`` copies
+    them into block ids allocated at admission, because the capture happens
+    inside the forward that produced the stop token. ``live`` publishes the
+    request's own running state page at finish instead: under speculative state
+    recovery that page already holds the committed endpoint, so nothing is
+    allocated at admission and nothing is copied. Requires
+    ``use_kda_recoverssm``; requests publish no auxiliary page, so a restore
+    replays one token like an ordinary prefix-cache hit."""
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
@@ -301,6 +312,7 @@ class CacheConfig:
             "prefix_cache_retention_interval",
             "recurrent_checkpoint_policy",
             "recurrent_checkpoint_slot_allocation",
+            "recurrent_checkpoint_response_source",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_fine_grained_prefix_cache",

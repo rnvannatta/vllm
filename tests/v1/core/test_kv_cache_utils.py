@@ -4502,7 +4502,11 @@ def test_boundary_capacity_includes_private_endpoints(
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(max_model_len=1048576),
         parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
-        cache_config=SimpleNamespace(mamba_cache_mode="align"),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            recurrent_checkpoint_slot_allocation="full",
+            recurrent_checkpoint_response_source="staged",
+        ),
     )
     attention = MLAAttentionSpec(
         block_size=2048,

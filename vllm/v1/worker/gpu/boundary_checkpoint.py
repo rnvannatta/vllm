@@ -671,14 +671,15 @@ class BoundaryCheckpointState:
                 and checkpoint.num_tokens >= request.recurrent_prefill_tail_boundary
             ):
                 self.seen[slot, PREFILL_TAIL_CHECKPOINT_SLOT] = 1
-            _restore_auxiliary_state_kernel[(self.auxiliary_metadata.shape[0],)](
-                self.auxiliary_metadata,
-                self.pool,
-                self.pool.stride(0),
-                checkpoint.auxiliary_block_ids[0],
-                slot,
-                BLOCK=1024,
-            )
+            if checkpoint.auxiliary_block_ids:
+                _restore_auxiliary_state_kernel[(self.auxiliary_metadata.shape[0],)](
+                    self.auxiliary_metadata,
+                    self.pool,
+                    self.pool.stride(0),
+                    checkpoint.auxiliary_block_ids[0],
+                    slot,
+                    BLOCK=1024,
+                )
             # Prefill consumes a canonical committed prefix, not the previous
             # verification interval's acceptance count.
             self.model_state.get_recurrent_checkpoint_acceptance()[slot] = 1

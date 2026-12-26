@@ -364,6 +364,10 @@ class Scheduler(SchedulerInterface):
             boundary_checkpoint_slot_allocation=(
                 vllm_config.cache_config.recurrent_checkpoint_slot_allocation
             ),
+            recurrent_checkpoint_response_source=(
+                vllm_config.cache_config.recurrent_checkpoint_response_source
+            ),
+            kda_state_recovery=vllm_config.cache_config.use_kda_recoverssm,
             num_lookahead_tokens=self.num_lookahead_tokens,
             enable_mamba_fine_grained_prefix_cache=(
                 self.cache_config.enable_mamba_fine_grained_prefix_cache
@@ -1507,6 +1511,10 @@ class Scheduler(SchedulerInterface):
                         )
                     boundary_logits_only = (
                         request.boundary_checkpoint is not None
+                        # The logits-only replay reads the auxiliary page, which
+                        # a reply endpoint published from the request's own state
+                        # page does not carry.
+                        and bool(request.boundary_checkpoint.auxiliary_block_ids)
                         and num_new_local_computed_tokens == request.num_tokens
                     )
                     if boundary_logits_only and num_scheduled_tokens:

@@ -119,7 +119,11 @@ def test_small_pool_capacity_covers_instruction_checkpoint_restore(num_blocks):
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(max_model_len=1048576),
         parallel_config=SimpleNamespace(decode_context_parallel_size=2),
-        cache_config=SimpleNamespace(mamba_cache_mode="align"),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            recurrent_checkpoint_slot_allocation="full",
+            recurrent_checkpoint_response_source="staged",
+        ),
     )
     max_model_len = _estimate_max_model_len_from_groups(
         config, groups, (num_blocks - 1) * _pool_bytes_per_block(groups)

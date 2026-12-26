@@ -1105,7 +1105,15 @@ def _request_boundary_reserve_blocks(vllm_config: VllmConfig, num_groups: int) -
     )
     # Short-context capacity must not reserve a tail endpoint that no request
     # can reach. The capacity search calls this for each candidate context.
-    slots = NUM_BOUNDARY_CHECKPOINT_SLOTS - int(not has_prefill_tail)
+    # ``written`` cannot see the hit depth, so it keeps the worst case; a
+    # ``response``-only slot set is visible here and reserves one endpoint.
+    if (
+        vllm_config.cache_config.recurrent_checkpoint_slot_allocation == "response"
+        or vllm_config.cache_config.recurrent_checkpoint_response_source == "live"
+    ):
+        slots = 1
+    else:
+        slots = NUM_BOUNDARY_CHECKPOINT_SLOTS - int(not has_prefill_tail)
     return (slots + 1) * (num_groups + 1)
 
 
