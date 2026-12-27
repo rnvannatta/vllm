@@ -399,8 +399,24 @@ class BoundaryCheckpointCache:
         if not self.supports_request(request) or request.skip_reading_prefix_cache:
             return None
         max_length = min(max_length, request.num_tokens)
-        if max_length <= 0:
-            return None
+        while max_length > 0:
+            checkpoint = self._find(request, max_length)
+            if checkpoint is None:
+                return None
+            if checkpoint.auxiliary_block_ids or (
+                checkpoint.num_tokens < request.num_tokens
+            ):
+                return checkpoint
+            # A reply endpoint is the index of the reply's last token, so a
+            # one-token reply publishes one at exactly the prompt's length. A
+            # request that re-sends that prompt then owns every token the
+            # checkpoint covers: it has nothing left to compute, and without an
+            # auxiliary page there is no stored hidden state to produce the last
+            # position's logits from. Offer a shorter endpoint instead.
+            max_length = checkpoint.num_tokens - 1
+        return None
+
+    def _find(self, request: Request, max_length: int) -> BoundaryCheckpoint | None:
         start = ((max_length - 1) // self.hash_block_size) * self.hash_block_size
         for offset in range(start, -1, -self.hash_block_size):
             root = self._roots.get(self._root_key(request, offset))

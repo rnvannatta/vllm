@@ -1066,12 +1066,14 @@ class KVCacheManager:
         kind: BoundaryCheckpointKind,
         num_ranks: int,
         reserve_admission: bool = False,
+        auxiliary: bool = True,
     ) -> BoundaryCheckpoint | None:
         """Reserve private destinations for an externally stored checkpoint.
 
         The imported state is invisible to prefix lookup until every worker
         acknowledges its completed H2D copies. Destinations are pinned in the
-        ordinary KV pool, including one page for target/draft auxiliary state.
+        ordinary KV pool, plus one page for target/draft auxiliary state when
+        the bundle carries one.
 
         With reserve_admission, also reserve a running slot and continuation
         credits that later new admissions must leave free. Successful
@@ -1095,6 +1097,11 @@ class KVCacheManager:
             return None
         if not 0 < num_tokens <= request.num_tokens:
             raise ValueError("Imported boundary must cover an existing request prefix")
+        if not auxiliary and num_tokens == request.num_tokens:
+            # A reply endpoint published from the producer's own state page has
+            # no auxiliary page, so a request it covers completely would have
+            # nothing left to compute and no stored hidden state to sample from.
+            raise ValueError("An auxiliary-less import must leave a token to compute")
         if not checkpoint_end_allowed(request, num_tokens):
             if reserve_admission:
                 raise ValueError(
@@ -1110,7 +1117,7 @@ class KVCacheManager:
             raise ValueError("Invalid external checkpoint kind or rank count")
         if page_positions != self.boundary_checkpoint_page_positions(num_tokens):
             raise ValueError("External checkpoint does not cover every live cache page")
-        count = sum(len(group) for group in page_positions) + 1
+        count = sum(len(group) for group in page_positions) + int(auxiliary)
         execution_blocks = 0
         if reserve_admission:
             if (
@@ -1162,7 +1169,7 @@ class KVCacheManager:
                 cache.next_id(),
                 num_tokens,
                 tuple(groups),
-                (next(sources).block_id,),
+                (next(sources).block_id,) if auxiliary else (),
                 draft_prefix_len=draft_prefix_len,
                 kind=kind,
             )

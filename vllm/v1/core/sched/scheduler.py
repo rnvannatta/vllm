@@ -805,6 +805,9 @@ class Scheduler(SchedulerInterface):
                 and request.num_computed_tokens == 0
                 and request.boundary_checkpoint is not None
                 and request.boundary_checkpoint.num_tokens == request.num_tokens
+                # The isolated step exists to replay the stored hidden state;
+                # a live endpoint carries none and must leave a token instead.
+                and bool(request.boundary_checkpoint.auxiliary_block_ids)
                 and (request.num_stale_output_tokens == 0 or request.drop_stale_output)
             ),
             None,
