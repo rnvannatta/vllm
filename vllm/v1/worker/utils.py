@@ -687,11 +687,39 @@ def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+    *,
+    require_disjoint: bool = False,
 ) -> None:
+    """Copy scheduler blocks within each cache, in place, without a temporary.
+
+    Eager torch has no in-place gather-scatter, so ``blocks[dst] = blocks[src]``
+    materialises a ``len(src) x row_bytes`` temporary before scattering it. The
+    temporary scales with how many pairs arrive in one step, and the checkpoint
+    restore rail delivers ~160 pairs of a 13.8 MB pool block -- 2.07 GiB against
+    the ~2 GiB a 0.985 engine leaves device-free, which killed EngineCore at
+    C=24 (docs/ENGINE_MEMORY.md). A per-pair ``copy_`` moves the same bytes with
+    no temporary, at the card's copy bandwidth.
+
+    The per-pair loop is only equivalent when no destination is also a source: a
+    swap (0->1, 1->0) needs the gather-then-scatter of the batched form. Callers
+    that own the pairing and guarantee disjointness pass ``require_disjoint=True``
+    so a violation is loud instead of silently taking the slow path.
+    """
     if not kv_cache_block_copies:
         return
 
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+    src_ids = {block_copy.src_block_id for block_copy in kv_cache_block_copies}
+    dst_ids = {block_copy.dst_block_id for block_copy in kv_cache_block_copies}
+    overlapping = src_ids & dst_ids
+    assert not (overlapping and require_disjoint), (
+        f"{len(overlapping)} block id(s) are both a copy source and a copy "
+        f"destination; this caller requires disjoint pairs: "
+        f"{sorted(overlapping)[:8]}"
+    )
+
+    indices_np = (
+        np.array(kv_cache_block_copies, dtype=np.int64) if overlapping else None
+    )
     indices: torch.Tensor | None = None
     seen: set[tuple[torch.device, int]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
@@ -702,11 +730,6 @@ def copy_kv_cache_blocks_inplace(
         if key in seen:
             continue
         seen.add(key)
-
-        if indices is None:
-            indices = async_tensor_h2d(indices_np, device=cache.device)
-        assert cache.device == indices.device
-        src, dst = indices.unbind(dim=1)
 
         kernel_blocks_per_block, remainder = divmod(cache.shape[0], num_blocks)
         assert remainder == 0, (
@@ -729,7 +752,23 @@ def copy_kv_cache_blocks_inplace(
             # Fold virtual block splitting into the shape so that dim 0 counts
             # scheduler blocks; unflatten of dim 0 is always a view.
             blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
-        blocks[dst] = blocks[src]
+        if overlapping:
+            # Some destination is also a source, so the copies have to observe
+            # each other's pre-copy contents: gather them all, then scatter.
+            if indices is None:
+                indices = async_tensor_h2d(indices_np, device=cache.device)
+            assert cache.device == indices.device
+            src, dst = indices.unbind(dim=1)
+            blocks[dst] = blocks[src]
+        else:
+            # Disjoint pairs: copy each one straight into its destination, so
+            # the peak temporary is zero regardless of how many pairs the
+            # scheduler restores in one step. Works for strided block views
+            # too, which a batched DMA cannot express.
+            for block_copy in kv_cache_block_copies:
+                blocks[int(block_copy.dst_block_id)].copy_(
+                    blocks[int(block_copy.src_block_id)]
+                )
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

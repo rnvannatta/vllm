@@ -1411,12 +1411,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
-        # zeroing new blocks and before the forward pass reads them.
+        # zeroing new blocks and before the forward pass reads them. Every
+        # producer of these pairs copies into a freshly allocated block, so a
+        # destination is never also a source; require that, or the copy falls
+        # back to materialising the whole batch as a temporary.
         if scheduler_output.kv_cache_block_copies:
             copy_kv_cache_blocks_inplace(
                 self.kv_caches,
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
+                require_disjoint=True,
             )
 
     def gather_batch_req_state(

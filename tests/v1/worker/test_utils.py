@@ -436,6 +436,62 @@ def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
     assert (backing[9] == -1).all()
 
 
+def test_copy_cpu_kv_cache_overlapping_pairs_are_simultaneous():
+    """A destination that is also a source needs gather-then-scatter.
+
+    The disjoint fast path copies pair by pair, which would write the first
+    pair's result into the second pair's source. This case is not reachable
+    from the checkpoint rail (its destinations are freshly allocated), but the
+    function is shared with prefix-cache CoW, so it has to stay correct.
+    """
+    blocks = torch.arange(24, dtype=torch.float32).reshape(8, 3)
+    first, second = blocks[0].clone(), blocks[1].clone()
+
+    copy_kv_cache_blocks_inplace(
+        [blocks],
+        num_blocks=8,
+        kv_cache_block_copies=[KVCacheBlockCopy(0, 1), KVCacheBlockCopy(1, 0)],
+    )
+
+    torch.testing.assert_close(blocks[0], second)
+    torch.testing.assert_close(blocks[1], first)
+
+
+def test_copy_cpu_kv_cache_require_disjoint_rejects_overlap():
+    """The rail passes require_disjoint, so an overlap must not be silent."""
+    blocks = torch.zeros(8, 3)
+
+    with pytest.raises(AssertionError, match="both a copy source"):
+        copy_kv_cache_blocks_inplace(
+            [blocks],
+            num_blocks=8,
+            kv_cache_block_copies=[KVCacheBlockCopy(0, 1), KVCacheBlockCopy(1, 0)],
+            require_disjoint=True,
+        )
+
+
+def test_copy_cpu_kv_cache_disjoint_pairs_copy_each_block():
+    """The fast path must move whole blocks and leave the rest untouched."""
+    blocks = torch.arange(8 * 3, dtype=torch.float32).reshape(8, 3)
+    expected = [blocks[i].clone() for i in range(8)]
+
+    copy_kv_cache_blocks_inplace(
+        [blocks],
+        num_blocks=8,
+        kv_cache_block_copies=[
+            KVCacheBlockCopy(0, 4),
+            KVCacheBlockCopy(2, 5),
+            KVCacheBlockCopy(7, 6),
+        ],
+        require_disjoint=True,
+    )
+
+    for src, dst in ((0, 4), (2, 5), (7, 6)):
+        torch.testing.assert_close(blocks[dst], expected[src])
+    for untouched in (1, 3):
+        torch.testing.assert_close(blocks[untouched], expected[untouched])
+
+
 @pytest.mark.parametrize("shared,rank", [(False, 0), (True, 0), (True, 1)])
 @pytest.mark.parametrize("has_copies", [False, True])
 def test_hisparse_host_copy_waits_for_writes_on_writer_only(

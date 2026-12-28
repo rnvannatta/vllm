@@ -1310,6 +1310,7 @@ class GPUModelRunner(
                 self.kv_caches,
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
+                require_disjoint=True,
             )
 
         # Free the cached encoder outputs.
