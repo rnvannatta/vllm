@@ -61,7 +61,7 @@ CacheDType = Literal[
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 MambaCacheMode = Literal["all", "align", "none"]
 RecurrentCheckpointPolicy = Literal["auto", "aligned", "request_boundaries"]
-RecurrentCheckpointSlotAllocation = Literal["full", "written", "response"]
+RecurrentCheckpointSlotAllocation = Literal["full", "response"]
 RecurrentCheckpointResponseSource = Literal["staged", "live"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
@@ -176,12 +176,9 @@ class CacheConfig:
     policy."""
     recurrent_checkpoint_slot_allocation: RecurrentCheckpointSlotAllocation = "full"
     """Which request-boundary endpoints get staging block ids at admission.
-    ``full`` allocates every endpoint the request can publish. ``written``
-    allocates only the endpoints a restored prefix leaves to write: an endpoint
-    at or below the restored prefix is marked seen and never captured, so its
-    staging pages would be held for the whole request and returned unused.
-    ``response`` keeps only the reply end, the one position every turn of every
-    conversation resumes from. Applies only to request-boundary checkpoints."""
+    ``full`` allocates every endpoint the request can publish. ``response``
+    keeps only the reply end, the one position every turn of every conversation
+    resumes from. Applies only to request-boundary checkpoints."""
     recurrent_checkpoint_response_source: RecurrentCheckpointResponseSource = "staged"
     """Where the reply endpoint's recurrent pages come from. ``staged`` copies
     them into block ids allocated at admission, because the capture happens

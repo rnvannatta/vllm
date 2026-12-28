@@ -185,9 +185,7 @@ class KVCacheManager:
         watermark: float = 0.0,
         enable_mamba_fine_grained_prefix_cache: bool = False,
         enable_boundary_checkpoints: bool = False,
-        boundary_checkpoint_slot_allocation: Literal[
-            "full", "written", "response"
-        ] = "full",
+        boundary_checkpoint_slot_allocation: Literal["full", "response"] = "full",
         recurrent_checkpoint_response_source: Literal["staged", "live"] = "staged",
         kda_state_recovery: bool = False,
         num_lookahead_tokens: int = 0,
@@ -274,8 +272,6 @@ class KVCacheManager:
             if enable_boundary_checkpoints and enable_caching
             else None
         )
-        # "written" gives staging block ids only to the endpoints a restored
-        # prefix leaves to write; "full" gives every publishable endpoint one.
         self.boundary_checkpoint_slot_allocation = boundary_checkpoint_slot_allocation
         # "live" publishes the reply endpoint from the request's own running
         # state page at finish instead of copying it into staging pages. That

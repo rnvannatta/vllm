@@ -154,9 +154,9 @@ def test_response_only_reserve_is_one_endpoint():
 
 
 def test_response_only_drops_three_endpoints_of_staging_per_request():
-    """Same request, three modes, one number each."""
+    """Same request, two modes, one number each."""
     cold_slots = {}
-    for mode in ("full", "written", "response"):
+    for mode in ("full", "response"):
         cache = manager(boundary_checkpoint_slot_allocation=mode)
         cold = request("cold-" + mode, "cold")
         cold.recurrent_prefill_tail_boundary = 64
@@ -168,9 +168,9 @@ def test_response_only_drops_three_endpoints_of_staging_per_request():
         cache.free(cold)
         assert cache.block_pool.get_num_free_blocks() == FREE
 
-    assert cold_slots == {"full": 4, "written": 4, "response": 1}
-    # `written` and `full` agree until a hit covers an endpoint; `response`
-    # is one endpoint in every case.
+    assert cold_slots == {"full": 4, "response": 1}
+    # `full` is every publishable endpoint; `response` is one endpoint in
+    # every case.
     warm = request("warm", "a")
     assert boundary_checkpoint_slots(warm, "response") == (
         RESPONSE_CHECKPOINT_SLOT,

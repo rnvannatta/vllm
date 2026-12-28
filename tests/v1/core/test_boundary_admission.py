@@ -527,9 +527,8 @@ def test_pending_copy_pins_survive_reader_release_and_id_reuse(action):
     req = request("reused-id")
     assert restore(cache, req) is not None
     drain(cache)
-    # The allocation is the request's written endpoints: under the default
-    # policy that is prompt, response and instruction, and a policy that
-    # skips endpoints the hit already covers drops the covered ones.
+    # The allocation is the request's publishable endpoints: under the
+    # default allocation that is prompt, response and instruction.
     assert len(req.boundary_checkpoint_blocks) == max(req.boundary_checkpoint_slots) + 1
     assert all(
         i > 0
