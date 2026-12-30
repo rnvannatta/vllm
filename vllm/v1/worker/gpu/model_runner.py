@@ -1376,8 +1376,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if scheduler_output.scheduled_new_reqs:
             self.req_states.apply_staged_writes()
             self.model_state.apply_staged_writes()
-        if self.sampler is not None:
-            self.sampler.apply_staged_writes()
+            # backport-pack1: vllm#62748
+            # Sampler state is staged only by Sampler.add_request() above, so a
+            # step without new requests has nothing to flush. Any new writer of
+            # sampler .np/stage_write outside add_request must move this back.
+            if self.sampler is not None:
+                self.sampler.apply_staged_writes()
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         # Add new blocks and update num_computed_tokens for the existing requests.
