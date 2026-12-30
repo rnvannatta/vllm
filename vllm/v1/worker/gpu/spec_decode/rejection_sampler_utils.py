@@ -817,6 +817,7 @@ def _resample_kernel(
     USE_BLOCK_VERIFICATION: tl.constexpr,
     CONTEXT_WIDTH: tl.constexpr,
     WATERMARK: tl.constexpr,
+    SKIP_MASKED_BLOCKS: tl.constexpr,  # backport-pack1: vllm#65100
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -847,6 +848,22 @@ def _resample_kernel(
         mask=mask,
         other=float("-inf"),
     ).to(tl.float32)
+
+    # backport-pack1: vllm#65100
+    if SKIP_MASKED_BLOCKS and tl.max(target_logits, axis=0) == float("-inf"):
+        # No target token survives in this block (e.g. top-k/top-p masked it),
+        # so neither does the residual: skip the draft load and the Gumbel draw.
+        tl.store(
+            resampled_local_argmax_ptr
+            + req_idx * resampled_local_argmax_stride
+            + block_idx,
+            block_idx * BLOCK_SIZE,
+        )
+        tl.store(
+            resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
+            float("-inf"),
+        )
+        return
 
     if is_bonus or not is_valid_rejected_draft:
         residual_logits = target_logits
@@ -1051,6 +1068,7 @@ def rejection_sample(
     contexts: torch.Tensor | None = None,
     watermarking: torch.Tensor | None = None,
     watermark_key: int | None = None,
+    skip_masked_vocab_blocks: bool = False,  # backport-pack1: vllm#65100
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     assert draft_logits is None or (
@@ -1358,6 +1376,7 @@ def rejection_sample(
         USE_BLOCK_VERIFICATION=use_block_verification,
         CONTEXT_WIDTH=context_width,
         WATERMARK=watermark,
+        SKIP_MASKED_BLOCKS=skip_masked_vocab_blocks,  # backport-pack1: vllm#65100
     )
 
     # Insert the resampled tokens into the output sampled.
