@@ -1307,6 +1307,10 @@ def rejection_sample(
             expanded_idx_mapping,
             temperature,
             PADDED_RESAMPLE_NUM_BLOCKS=triton.next_power_of_2(resample_num_blocks),
+            # backport-pack1: vllm#66048
+            # The kernel reads and updates num_sampled in place. Multiple warps can
+            # observe the increment before loading the original resampling index.
+            num_warps=1,
         )
         return sampled, num_sampled
 
@@ -1370,5 +1374,9 @@ def rejection_sample(
         expanded_idx_mapping,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        # backport-pack1: vllm#66048
+        # The kernel reads and updates num_sampled in place. Multiple warps can
+        # observe the increment before loading the original resampling index.
+        num_warps=1,
     )
     return sampled, num_sampled
