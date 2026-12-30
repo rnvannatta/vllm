@@ -387,8 +387,10 @@ class B12xPcieAllReduce:
     def _initialize_twoshot(self) -> None:
         """Lossless bf16 two-shot for payloads above the one-shot ceiling."""
         max_bytes = _twoshot_max_bytes()
-        if max_bytes <= 0 or self.world_size != 4:
+        if max_bytes <= 0:
             return
+        # The runtime owns the supported world sizes (2 and 4); an unsupported
+        # group is rejected below and the failure is agreed across ranks.
         twoshot_cls = _load_b12x_twoshot_bf16()
         if twoshot_cls is None:
             logger.warning("B12X PCIe two-shot bf16 requested but unavailable.")
