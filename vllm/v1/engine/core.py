@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import json
 import os
 import queue
 import signal
@@ -225,6 +226,7 @@ class EngineCore:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
         self._last_model_completion_time: float | None = None
+        self._step_log = self._open_step_log()
 
         self.is_ec_consumer = (
             vllm_config.ec_transfer_config is None
@@ -621,7 +623,9 @@ class EngineCore:
         self, scheduler_output: SchedulerOutput
     ) -> tuple[Future[Any], float | None]:
         started_at = (
-            time.perf_counter() if scheduler_output.compute_timing_enabled else None
+            time.perf_counter()
+            if scheduler_output.compute_timing_enabled or self._step_log is not None
+            else None
         )
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         return future, started_at
@@ -650,6 +654,8 @@ class EngineCore:
             else max(completed_at, previous_completion)
         )
         service_class = scheduler_output.compute_service_class
+        if self._step_log is not None:
+            self._write_step_record(elapsed_seconds)
         if service_class is None:
             return
         self.scheduler.record_compute_time(
@@ -658,6 +664,42 @@ class EngineCore:
             contended=scheduler_output.compute_contention,
             scheduled_tokens=scheduler_output.compute_service_tokens,
         )
+
+    def _open_step_log(self) -> Any:
+        """Open VLLM_SCHED_STEP_LOG for append, or return None.
+
+        A per-step record holds token counts, the scheduler class and the
+        step's elapsed time -- never request content, matching the rule that
+        usage tracking stores counts and timing only.
+        """
+        path = envs.VLLM_SCHED_STEP_LOG
+        if not path:
+            return None
+        try:
+            handle = open(path, "a", buffering=1)
+        except OSError as exc:
+            logger.warning("VLLM_SCHED_STEP_LOG=%s is not writable: %s", path, exc)
+            return None
+        logger.info("Writing per-step scheduler records to %s", path)
+        return handle
+
+    def _write_step_record(self, elapsed_seconds: float) -> None:
+        """Append one step's shape and cost to VLLM_SCHED_STEP_LOG.
+
+        Paired FIFO against the scheduler's records so an engine that runs
+        ahead of its executions still attributes time to the right step.
+        """
+        record = self.scheduler.take_step_record()
+        if record is None:
+            return
+        record["ms"] = round(elapsed_seconds * 1000.0, 3)
+        try:
+            self._step_log.write(json.dumps(record, separators=(",", ":")) + "\n")
+            self._step_log.flush()
+        except OSError:
+            # A full disk must not take the engine down; report once and stop.
+            logger.warning_once("VLLM_SCHED_STEP_LOG write failed; disabling it")
+            self._step_log = None
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.

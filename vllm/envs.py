@@ -180,6 +180,7 @@ if TYPE_CHECKING:
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_CHECKPOINT_RESTORE_MAX_WAIT_S: float = 60.0
     VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS: bool = False
+    VLLM_SCHED_STEP_LOG: str = ""
     VLLM_MLA_DISABLE: bool = False
     VLLM_K3_DENSE_MLA_PARTIAL_DTYPE: Literal["bf16", "fp32"] = "bf16"
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -1569,6 +1570,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS": lambda: (
         os.getenv("VLLM_SCHEDULER_UNCAP_PREFILL_ONLY_STEPS", "0") == "1"
     ),
+    # Write one JSONL line per executed engine step to this path: the step's
+    # decode and prefill request and token counts, its scheduler class, and its
+    # elapsed milliseconds. Counts and timings only, never request content. It
+    # is the only way to see what adding P prefill tokens to a decode step
+    # costs, because everywhere else a mixed step's time is charged to a single
+    # class. bench/stepmix.py reads it. Empty disables it.
+    "VLLM_SCHED_STEP_LOG": lambda: os.getenv("VLLM_SCHED_STEP_LOG", ""),
     # If set, vLLM will disable the MLA attention optimizations.
     "VLLM_MLA_DISABLE": lambda: bool(int(os.getenv("VLLM_MLA_DISABLE", "0"))),
     # Keep dense MLA split partials in FP32 until the merge when requested.

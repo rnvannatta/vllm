@@ -245,6 +245,59 @@ class SchedulerConfig:
     This setting is ignored by ``round-robin`` when left at ``auto``.
     """
 
+    prefill_ladder: bool = False
+    """Classify prefill by cost per step instead of by kind.
+
+    Replaces ``prefill_compute_share``, ``max_parallel_prefills`` and
+    ``prefill_schedule_interval``. Every scheduler step is one of five modes
+    (see ``vllm/v1/core/sched/prefill_ladder.py``): decode-only, free-running
+    prefill with nothing decoding, the 1-in-N oldest prefill, little prefills
+    packed into a decode step, or a quiet decode-only step that defers big
+    prefill. Decisions use step-counter arithmetic only, never wall clock.
+    """
+
+    prefill_ladder_k: int = Field(default=0, ge=0)
+    """Little/big threshold on a request's remaining prefill tokens.
+
+    ``0 < remaining <= k`` is little. Classification is per step, so the last
+    ``k`` tokens of a big prefill ride a decode step too. Zero makes every
+    prefill big.
+    """
+
+    prefill_ladder_allowance: int = Field(default=0, ge=0)
+    """Prefill tokens a little-prefill step may schedule.
+
+    This is the bite a decode stream wears. Must be zero or at least the KV
+    block size: a mid-prefill chunk has to end block-aligned, so a smaller
+    allowance rounds to zero and livelocks. Zero means no cap beyond the
+    step's token budget.
+    """
+
+    prefill_ladder_oldest_period: int = Field(default=0, ge=0)
+    """Steps between big-prefill slots: one step in N serves the oldest
+    pending prefill regardless of size, the rest serve little work only.
+
+    This is the completion guarantee for large prefills and the knob that
+    prices decode latency against big-prefill throughput. Zero means every
+    step may serve any prefill.
+    """
+
+    prefill_ladder_big_tokens: int = Field(default=0, ge=0)
+    """Tokens one big prefill may schedule in its slot. Zero uses the step's
+    full scheduled-token budget."""
+
+    prefill_ladder_pack: bool = False
+    """Schedule little prefill in the same step as the decodes.
+
+    Default off, measured: a mixed step costs a ~150 ms constant while the
+    batch still fits a captured CUDA graph and ~430 ms once it does not, and
+    neither shrinks with the amount of prefill work, so packing loses against a
+    decode step plus a prefill step at every size (docs/PREFILL_NAKBA.md §9.5).
+    When False, little prefill gets its own step and the steps alternate with
+    the same order and allowance. Kept so the measurement can be re-run when
+    the capture sizes or cudagraph mode change.
+    """
+
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
     avoid gaps in GPU utilization, leading to better latency and throughput.
@@ -381,6 +434,50 @@ class SchedulerConfig:
             raise ValueError(
                 "prefill interleaving requires enable_chunked_prefill=True"
             )
+        if self.prefill_ladder:
+            # The ladder replaces all three of these, and the serving profile
+            # ships them set (prefill-compute-share 0.4), so they are cleared
+            # rather than rejected: one policy decides the step's class, and it
+            # is this one. Nothing is silently ignored -- the warning names
+            # what was turned off.
+            superseded = []
+            if self.prefill_compute_share is not None:
+                superseded.append(f"prefill_compute_share={self.prefill_compute_share}")
+                self.prefill_compute_share = None
+                self.prefill_compute_half_life = None
+            if self.max_parallel_prefills != 1:
+                superseded.append(
+                    f"max_parallel_prefills={self.max_parallel_prefills}"
+                )
+                self.max_parallel_prefills = 1
+                self.prefill_policy = "round-robin"
+            if self.max_num_prefill_tokens_per_step > 0:
+                superseded.append(
+                    "max_num_prefill_tokens_per_step="
+                    f"{self.max_num_prefill_tokens_per_step}"
+                )
+                self.max_num_prefill_tokens_per_step = 0
+            if superseded:
+                logger.warning(
+                    "prefill_ladder replaces %s; the ladder is the only "
+                    "prefill policy this engine runs",
+                    ", ".join(superseded),
+                )
+            if not self.enable_chunked_prefill:
+                raise ValueError("prefill_ladder requires enable_chunked_prefill=True")
+            if self.prefill_ladder_oldest_period < 1:
+                raise ValueError(
+                    "prefill_ladder requires prefill_ladder_oldest_period >= 1"
+                )
+            if self.prefill_ladder_k < 1:
+                raise ValueError("prefill_ladder requires prefill_ladder_k >= 1")
+            if (
+                self.prefill_ladder_big_tokens > self.max_num_batched_tokens
+                or self.prefill_ladder_allowance > self.max_num_batched_tokens
+            ):
+                raise ValueError(
+                    "prefill_ladder token caps cannot exceed max_num_batched_tokens"
+                )
 
         if is_encoder_decoder:
             if interleaving_enabled:

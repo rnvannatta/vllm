@@ -736,6 +736,12 @@ class EngineArgs:
     max_parallel_prefills: MaxParallelPrefills = SchedulerConfig.max_parallel_prefills
     prefill_policy: PrefillPolicy = SchedulerConfig.prefill_policy
     decode_refill_target: DecodeRefillTarget = SchedulerConfig.decode_refill_target
+    prefill_ladder: bool = SchedulerConfig.prefill_ladder
+    prefill_ladder_k: int = SchedulerConfig.prefill_ladder_k
+    prefill_ladder_allowance: int = SchedulerConfig.prefill_ladder_allowance
+    prefill_ladder_oldest_period: int = SchedulerConfig.prefill_ladder_oldest_period
+    prefill_ladder_big_tokens: int = SchedulerConfig.prefill_ladder_big_tokens
+    prefill_ladder_pack: bool = SchedulerConfig.prefill_ladder_pack
 
     watermark: float = SchedulerConfig.watermark
 
@@ -1780,6 +1786,18 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--decode-refill-target", **decode_refill_target_kwargs
         )
+        for ladder_flag in (
+            "prefill_ladder",
+            "prefill_ladder_k",
+            "prefill_ladder_allowance",
+            "prefill_ladder_oldest_period",
+            "prefill_ladder_big_tokens",
+            "prefill_ladder_pack",
+        ):
+            scheduler_group.add_argument(
+                "--" + ladder_flag.replace("_", "-"),
+                **scheduler_kwargs[ladder_flag],
+            )
         scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
             **scheduler_kwargs["disable_hybrid_kv_cache_manager"],
@@ -2638,6 +2656,12 @@ class EngineArgs:
             max_parallel_prefills=self.max_parallel_prefills,
             prefill_policy=self.prefill_policy,
             decode_refill_target=self.decode_refill_target,
+            prefill_ladder=self.prefill_ladder,
+            prefill_ladder_k=self.prefill_ladder_k,
+            prefill_ladder_allowance=self.prefill_ladder_allowance,
+            prefill_ladder_oldest_period=self.prefill_ladder_oldest_period,
+            prefill_ladder_big_tokens=self.prefill_ladder_big_tokens,
+            prefill_ladder_pack=self.prefill_ladder_pack,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             stream_interval=self.stream_interval,

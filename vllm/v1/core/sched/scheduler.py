@@ -60,6 +60,10 @@ from vllm.v1.core.sched.prefill_interleave import (
     resolve_decode_refill_target,
     resolve_max_parallel_prefills,
 )
+from vllm.v1.core.sched.prefill_ladder import (
+    LadderStep,
+    PrefillLadder,
+)
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -418,6 +422,36 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.decode_refill_target,
             max_parallel_prefills=self.max_parallel_prefills,
         )
+        # The prefill ladder replaces the share and lane controllers outright;
+        # SchedulerConfig rejects enabling both, so only one of them is built.
+        self.prefill_ladder = (
+            PrefillLadder(
+                little_tokens=self.scheduler_config.prefill_ladder_k,
+                allowance=self.scheduler_config.prefill_ladder_allowance,
+                oldest_period=self.scheduler_config.prefill_ladder_oldest_period,
+                big_tokens=self.scheduler_config.prefill_ladder_big_tokens,
+                pack=self.scheduler_config.prefill_ladder_pack,
+            )
+            if self.scheduler_config.prefill_ladder
+            else None
+        )
+        if self.prefill_ladder is not None:
+            # `_mamba_block_aligned_split` aligns a mid-prefill chunk to
+            # cache_config.block_size, so an allowance under one of those rounds
+            # to zero and the request is skipped every step. Fail at startup,
+            # not as a stall.
+            alignment = self.cache_config.block_size
+            allowance = self.scheduler_config.prefill_ladder_allowance
+            if 0 < allowance < alignment:
+                raise ValueError(
+                    f"prefill_ladder_allowance={allowance} is below the "
+                    f"prefill chunk alignment {alignment}; a smaller bite "
+                    "cannot be scheduled"
+                )
+        # Per-step records for VLLM_SCHED_STEP_LOG, FIFO against the execution
+        # feedback so an async or pipelined engine pairs them correctly.
+        self.step_log_enabled = bool(envs.VLLM_SCHED_STEP_LOG)
+        self._step_records: deque[dict[str, Any]] = deque()
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -908,7 +942,8 @@ class Scheduler(SchedulerInterface):
         needs_decode_count = throttle_prefills or (
             has_possible_prefill
             and (
-                self.compute_share_controller is not None
+                self.prefill_ladder is not None
+                or self.compute_share_controller is not None
                 or (
                     self.max_parallel_prefills > 1
                     and self.scheduler_config.prefill_policy == "decode-aware"
@@ -962,7 +997,21 @@ class Scheduler(SchedulerInterface):
         selected_compute_class: ComputeServiceClass | None = None
         compute_contention = False
         compute_contention_started = False
-        if self.compute_share_controller is not None:
+        ladder_step: LadderStep | None = None
+        if self.prefill_ladder is not None:
+            # The ladder decides the step's class itself; the VR controller and
+            # the lane partitioner are mutually exclusive with it by config.
+            ladder_step = self.prefill_ladder.begin_step(
+                running=self.running,
+                waiting=self.waiting if admission_open else (),
+                skipped_waiting=self.skipped_waiting if admission_open else (),
+                current_step=self.current_step,
+                has_runnable_decode=has_eligible_decode,
+                admission_open=admission_open,
+                is_local_prefill=self._request_has_local_prefill,
+                is_runnable_decode=self._request_is_runnable_decode,
+            )
+        elif self.compute_share_controller is not None:
             prior_contention = self.compute_share_controller.contention_active
             has_prefill_candidate = (
                 has_possible_prefill
@@ -1003,7 +1052,20 @@ class Scheduler(SchedulerInterface):
         adaptive_defer_prefills = (
             selected_compute_class == "decode" and compute_contention
         )
-        defer_prefills = legacy_defer_prefills or adaptive_defer_prefills
+        if ladder_step is not None:
+            # "quiet" is the design: the N-1 non-oldest slots schedule no big
+            # prefill, so a decode stream is never interrupted by one.
+            defer_prefills = self.prefill_ladder.defers_prefill(ladder_step)
+        else:
+            defer_prefills = legacy_defer_prefills or adaptive_defer_prefills
+
+        # Prefill tokens this step may still schedule under the ladder's cap.
+        # None means the cap is the step's own token budget.
+        prefill_budget = (
+            ladder_step.step_tokens
+            if ladder_step is not None and ladder_step.step_tokens is not None
+            else self.max_num_scheduled_tokens
+        )
 
         needs_multiple_running_passes = (
             self.compute_share_controller is not None
@@ -1020,15 +1082,34 @@ class Scheduler(SchedulerInterface):
             *,
             allow_preemption: bool = True,
             enforce_lora_limit: bool = False,
+            ladder_order: list[str] | None = None,
         ) -> None:
             nonlocal draft_input_budget
             nonlocal encoder_compute_budget
             nonlocal input_budget
+            nonlocal prefill_budget
             nonlocal prefill_scheduled
             nonlocal token_budget
+            # The ladder serves requests in its own order; the legacy paths
+            # walk the running queue. Either way the pass works on a snapshot,
+            # so a preemption cannot shift the cursor under it. Only requests
+            # already in `running` belong here: admission is the waiting pass.
+            if ladder_order is not None:
+                running_ids = {request.request_id for request in self.running}
+                candidates = [
+                    self.requests[request_id]
+                    for request_id in ladder_order
+                    if request_id in running_ids
+                ]
+            else:
+                candidates = list(self.running)
+            preempted_ids: set[str] = set()
             req_index = 0
-            while req_index < len(self.running) and token_budget > 0:
-                request = self.running[req_index]
+            while req_index < len(candidates) and token_budget > 0:
+                request = candidates[req_index]
+                if request.request_id in preempted_ids:
+                    req_index += 1
+                    continue
                 if request.request_id in num_scheduled_tokens or (
                     running_req_ids_at_step_start is not None
                     and request.request_id not in running_req_ids_at_step_start
@@ -1160,6 +1241,12 @@ class Scheduler(SchedulerInterface):
                     request, request.num_computed_tokens, num_new_tokens
                 )
 
+                if ladder_step is not None and request.is_prefill_chunk:
+                    # This step's little or big allowance, and its bite cap.
+                    num_new_tokens = ladder_step.clamp(
+                        num_new_tokens, prefill_budget
+                    )
+
                 if num_new_tokens == 0:
                     # The request cannot be scheduled because one of the following
                     # reasons:
@@ -1219,15 +1306,10 @@ class Scheduler(SchedulerInterface):
                             break
 
                         if self.policy == SchedulingPolicy.PRIORITY:
-                            # Record the index of the preemption victim to
-                            # maintain accurate loop state.
-                            victim_index = self.running.index(preempted_req)
-                            del self.running[victim_index]
-                            # Decrement the loop cursor if the removed request
-                            # preceded the current iteration, preventing the
-                            # silent omission of the subsequent request.
-                            if victim_index < req_index:
-                                req_index -= 1
+                            # The victim leaves the running queue; the pass
+                            # iterates a snapshot, so the cursor is unchanged
+                            # and the victim is skipped by id if unvisited.
+                            del self.running[self.running.index(preempted_req)]
 
                             if preempted_req in scheduled_running_reqs:
                                 preempted_req_id = preempted_req.request_id
@@ -1267,6 +1349,7 @@ class Scheduler(SchedulerInterface):
                                 preempted_req.request_id
                             )
                         preempted_reqs.append(preempted_req)
+                        preempted_ids.add(preempted_req.request_id)
                         if preempted_req == request:
                             # No more request to preempt. Cannot schedule this request.
                             break
@@ -1286,6 +1369,8 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[request_id] = new_blocks
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                if ladder_step is not None and request.is_prefill_chunk:
+                    prefill_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
                 draft_input_budget -= separate_draft_input_tokens
                 if enforce_lora_limit and request.lora_request:
@@ -1340,7 +1425,10 @@ class Scheduler(SchedulerInterface):
         reserve_boundary_logits_step = boundary_logits_request is not None
         boundary_logits_taken = False
         if not reserve_boundary_logits_step:
-            schedule_running_requests(initial_service_class)
+            if ladder_step is not None:
+                schedule_running_requests(ladder_order=ladder_step.order)
+            else:
+                schedule_running_requests(initial_service_class)
 
         # Record the LoRAs in scheduled_running_reqs
         scheduled_loras: set[int] = set()
@@ -1385,11 +1473,20 @@ class Scheduler(SchedulerInterface):
                         break
                     selected = ready_imports.pop(0)
                 if selected is None:
-                    request_queue = self._select_waiting_queue_for_scheduling()
-                    assert request_queue is not None
-                    request = request_queue.peek_request()
+                    if ladder_step is not None:
+                        waiting_selection = self._ladder_waiting_selection(
+                            ladder_step, considered_ids
+                        )
+                        if waiting_selection is None:
+                            break
+                        request_queue, request = waiting_selection
+                    else:
+                        request_queue = self._select_waiting_queue_for_scheduling()
+                        assert request_queue is not None
+                        request = request_queue.peek_request()
                     if (
-                        prefill_interleave_step is not None
+                        ladder_step is None
+                        and prefill_interleave_step is not None
                         and self._request_has_local_prefill(request)
                     ):
                         waiting_selection = (
@@ -1778,6 +1875,12 @@ class Scheduler(SchedulerInterface):
                         request, num_computed_tokens, num_new_tokens
                     )
 
+                    if ladder_step is not None and has_local_prefill:
+                        # This step's little or big allowance, and its bite cap.
+                        num_new_tokens = ladder_step.clamp(
+                            num_new_tokens, prefill_budget
+                        )
+
                     if num_new_tokens == 0:
                         # The request cannot be scheduled.
                         if not interleaved_local_prefill:
@@ -1938,6 +2041,8 @@ class Scheduler(SchedulerInterface):
                 if has_local_prefill:
                     scheduled_prefill_req_ids.add(request_id)
                 token_budget -= num_new_tokens
+                if ladder_step is not None and has_local_prefill:
+                    prefill_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
                 draft_input_budget -= separate_draft_input_tokens
                 request.status = RequestStatus.RUNNING
@@ -2231,6 +2336,12 @@ class Scheduler(SchedulerInterface):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        if self.step_log_enabled:
+            # Built before the computed-token advance so the split reflects the
+            # work this step does: a request that finishes its prompt here
+            # contributed prefill rows, not decode rows.
+            self._record_step(scheduler_output, ladder_step)
+
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         controller = self.compute_share_controller
@@ -2258,6 +2369,48 @@ class Scheduler(SchedulerInterface):
                 contended=scheduler_output.compute_contention,
             )
         return scheduler_output
+
+    def _record_step(
+        self, scheduler_output: SchedulerOutput, ladder_step: LadderStep | None
+    ) -> None:
+        """Queue one step-log record for core.py to stamp with its timing."""
+        decode_reqs = decode_tokens = prefill_reqs = prefill_tokens = 0
+        for request_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            request = self.requests.get(request_id)
+            if request is None:
+                continue
+            # Pre-step counts: a request that finishes its prompt in this step
+            # contributed prefill rows, not decode rows.
+            if request.num_computed_tokens < request.num_tokens:
+                prefill_reqs += 1
+                prefill_tokens += num_tokens
+            else:
+                decode_reqs += 1
+                decode_tokens += num_tokens
+        if ladder_step is not None:
+            mode = ladder_step.mode
+        elif scheduler_output.compute_service_class is not None:
+            mode = "share-" + scheduler_output.compute_service_class
+        else:
+            mode = "none"
+        self._step_records.append(
+            {
+                "step": self.current_step,
+                "mode": mode,
+                "decode_reqs": decode_reqs,
+                "decode_tokens": decode_tokens,
+                "prefill_reqs": prefill_reqs,
+                "prefill_tokens": prefill_tokens,
+                "tokens": scheduler_output.total_num_scheduled_tokens,
+                "running": len(self.running),
+                "waiting": len(self.waiting) + len(self.skipped_waiting),
+                "contended": scheduler_output.compute_contention,
+            }
+        )
+
+    def take_step_record(self) -> dict[str, Any] | None:
+        """Pop the oldest step-log record, pairing it with its execution."""
+        return self._step_records.popleft() if self._step_records else None
 
     def record_compute_time(
         self,
@@ -3391,6 +3544,26 @@ class Scheduler(SchedulerInterface):
             return self.waiting if waiting_req < skipped_req else self.skipped_waiting
 
         return self.waiting or self.skipped_waiting or None
+
+    def _ladder_waiting_selection(
+        self, step: LadderStep, considered_ids: set[str]
+    ) -> tuple[RequestQueue, Request] | None:
+        """The next request in the ladder's order that is still queued.
+
+        The ladder decides the order across both queues, so it cannot use a
+        queue head. `considered_ids` is what stops a request that was skipped
+        this step from being selected again in the same pass.
+        """
+        for request_id in step.order:
+            if request_id in considered_ids:
+                continue
+            request = self.requests.get(request_id)
+            if request is None:
+                continue
+            queue = self._waiting_queue_of(request)
+            if queue is not None:
+                return queue, request
+        return None
 
     def _handle_stopped_request(self, request: Request) -> bool:
         """Return True if finished (can be False for resumable requests)."""
