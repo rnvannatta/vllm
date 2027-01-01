@@ -54,6 +54,20 @@ _INDEX_PAGE_SIZE = 64
 _INDEX_PAGE_BYTES = _INDEX_PAGE_SIZE * _INDEX_CACHE_WIDTH
 
 
+
+def _hisparse_sync_debug(tag: str) -> None:
+    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1).
+
+    Device asserts surface asynchronously at the next sync point; these
+    probes bracket the standalone-pool kernels to locate the real launch.
+    """
+    import os
+
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1":
+        torch.cuda.synchronize()
+        print(f"HISPARSE_SYNC {tag} ok", flush=True)
+
+
 class Glm5NextIndexerScratch(nn.Module):
     """Temporary storage for sequential pooled-indexer calls on one model stream.
 
@@ -700,6 +714,7 @@ class Glm5NextPooledIndexer(nn.Module):
                 None if standalone_pool else self._parent_stride_pages
             ),
         )
+        _hisparse_sync_debug("after update_decode_pools")
         pool_table = (
             pool_metadata.block_table if standalone_pool else main_metadata.block_table
         )
@@ -845,6 +860,7 @@ class Glm5NextPooledIndexer(nn.Module):
             expand_pool_ids(
                 pool_ids[:live_rows], positions[:live_rows], output[:live_rows]
             )
+        _hisparse_sync_debug("end of pooled indexer forward")
         return output
 
     def snapshot_speculative_interval_starts(self) -> None:

@@ -569,6 +569,11 @@ def build_hisparse_prefill_staging_plan(
     remapped = torch.where(valid, referenced_bt.flatten(), 0)
     new_bt_storage = torch.zeros(scratch_index + 1, dtype=torch.int32, device=device)
     new_bt_storage.scatter_(0, scatter_positions, remapped)
+    import os
+
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1":
+        torch.cuda.synchronize()
+        print("HISPARSE_SYNC after staging scatter ok", flush=True)
     new_bt = new_bt_storage[:-1].view_as(block_table)
     valid_rows = row_ids >= 0
     dst_rows = torch.arange(row_ids.shape[1], dtype=torch.int32, device=device).view(
