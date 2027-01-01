@@ -1145,7 +1145,14 @@ def get_max_concurrency_for_kv_cache_config(
         else:
             num_blocks_per_request += required
     num_blocks_per_request += _request_boundary_reserve_blocks(
-        vllm_config, len(kv_cache_config.kv_cache_groups)
+        vllm_config,
+        # Host-resident source pages are staged from their own pinned pool,
+        # not the device block pool: they consume no checkpoint reserve here.
+        sum(
+            1
+            for group in kv_cache_config.kv_cache_groups
+            if not group.host_resident
+        ),
     )
     limits = [kv_cache_config.num_blocks / num_blocks_per_request]
     if host_blocks_per_request:

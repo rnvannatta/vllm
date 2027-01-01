@@ -369,6 +369,9 @@ def allocate_hisparse_host_pools(
             region.create_next_canonical_view(size).view(-1) for size in tensor_sizes
         ]
     except Exception:
+        # Drop caller-held exports first so mmap.close() can actually close
+        # instead of surfacing a BufferError that masks the real failure.
+        pools = None
         region.cleanup()
         raise
     return pools, [], region

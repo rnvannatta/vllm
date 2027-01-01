@@ -7,7 +7,9 @@ fuses its compressed indexer pool into the attention group's padded pages, so
 moving the source group to host would drag the pool across PCIe every decode
 step. Under ``hisparse_config`` each sparse-MLA layer registers one of these
 layers instead: an ``INDEXER``-role ``MLAAttentionSpec`` (4 tokens per 132-byte
-state, one 64-row C4 page per 256-token block) that forms its own device-resident
+state, 64-row C4 pages of 8448 B; the manager block holds
+``block_size // 256`` of them — 8 at the aligned 2048-token block) that forms
+its own device-resident
 cache group. The pooled indexer then writes and reads the pool through this
 layer's tensor and this group's block table
 (docs/HISPARSE_PLAN.md, "GLM fused pool split").
@@ -70,7 +72,7 @@ class Glm5PoolMetadataBuilder(AttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # get_compressed_slot_mapping addresses table entries in pool rows:
-        # one 256-token manager block holds 64 of them.
+        # one manager block holds num_states of them (512 at 2048 tokens).
         self._pool_rows_per_block = int(kv_cache_spec.num_states)
         self._pool_size = int(kv_cache_spec.tokens_per_state)
         self.slot_mapping_buffer = torch.empty(

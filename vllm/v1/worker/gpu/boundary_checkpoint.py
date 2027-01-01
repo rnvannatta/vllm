@@ -351,6 +351,12 @@ class BoundaryCheckpointState:
         storage_metadata = []
         self._storages: list[torch.Tensor] = []
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+            if group.host_resident:
+                # HiSparse host-resident source pages live in a separate
+                # pinned pool sized by hisparse_host_num_blocks, not the
+                # shared device backing: they cannot be staged into the
+                # device checkpoint pages.
+                continue
             if all(
                 isinstance(spec, MambaSpec)
                 for spec in iter_layer_specs(group.kv_cache_spec)

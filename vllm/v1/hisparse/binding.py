@@ -147,6 +147,9 @@ def init_hisparse_kv_cache(
         )
         return kv_caches
     except Exception:
+        # Drop caller-held views over the host backing so cleanup's mmap
+        # close can succeed instead of masking this error with a BufferError.
+        kv_caches = None
         if host_pool.shared_region is not None:
             host_pool.shared_region.cleanup()
         raise
