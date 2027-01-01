@@ -118,8 +118,9 @@ class Glm5PoolBackend(DeepseekV32IndexerBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
-        # Keep the manager page intact: one C4 page (64 pool rows) per
-        # 256-token block, so pool block-table entries are whole C4 pages.
+        # Keep the manager page intact so pool block-table entries stay in
+        # manager units (each entry = block_size/256 C4 pages: 8 at the
+        # aligned 2048-token block).
         return [MultipleOf(64)]
 
     @staticmethod

@@ -656,8 +656,18 @@ class Glm5NextPooledIndexer(nn.Module):
             )
 
         decode_only = decode_rows == live_rows
+        standalone_pool = pool_metadata is not None
+        # Physical selection emits source-space slots (page*block + offset
+        # through the source table); the fused kernel consumes them directly.
+        # Under HiSparse the decode path instead re-translates the buffer as
+        # request-relative logical positions (convert_decode_logical_to_
+        # physical_topk), so the selection must stay logical — the emitted
+        # physical expansion is fused-path-only.
         emit_physical_selection = (
-            decode_only and self.dcp_world_size == 1 and self._emit_physical_selection
+            decode_only
+            and self.dcp_world_size == 1
+            and self._emit_physical_selection
+            and not standalone_pool
         )
         if emit_physical_selection:
             if self._main_cache_num_blocks < 1:
@@ -665,7 +675,6 @@ class Glm5NextPooledIndexer(nn.Module):
             if self._physical_selection_plan is None:
                 raise RuntimeError("GLM physical selection has not been declared")
 
-        standalone_pool = pool_metadata is not None
         write_slots = (
             pool_metadata.slot_mapping[:rows]
             if standalone_pool
