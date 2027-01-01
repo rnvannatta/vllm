@@ -684,10 +684,10 @@ class HiSparseConnectorWorker:
             # the same rows twice, which is wasteful but not incorrect.
             import traceback
 
-            logger.warning_once(
-                "HiSparse layer %d mirrored twice; skipping duplicate.\\n%s",
-                layer_index,
-                "".join(traceback.format_stack()[-6:-1]),
+            print(
+                f"HiSparse layer {layer_index} mirrored twice; skipping "
+                f"duplicate.\n{''.join(traceback.format_stack()[-6:-1])}",
+                flush=True,
             )
             return
         state = self._slot_mapping_staging
