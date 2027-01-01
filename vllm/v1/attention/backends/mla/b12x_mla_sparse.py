@@ -2516,6 +2516,18 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
             return output, lse
         return output, None
 
+
+
+def _hisparse_sync_debug(tag: str) -> None:
+    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
+    import os
+
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+        torch.cuda.is_current_stream_capturing()
+    ):
+        torch.cuda.synchronize()
+        print(f"HISPARSE_SYNC {tag} ok", flush=True)
+
     def _hisparse_run_rows(
         self,
         group: HiSparseMLAIndexGroup,
@@ -2541,6 +2553,7 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
                 )
             )
             kv_for_run: torch.Tensor = group.physical_kv_cache(self.index_group_index)
+            _hisparse_sync_debug("decode after convert_decode_logical_to_physical_topk")
         else:
             run_plan = self._plan(("extend", self._max_tokens))
             staged_cache, staged_block_table, staged_req_ids = (
@@ -2589,4 +2602,5 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
         result = self._run(binding)
         # The extend kernel returns LSE even when decode does not request it.
         output, lse = result if isinstance(result, tuple) else (result, None)
+        _hisparse_sync_debug(f"{('decode' if is_decode else 'extend')} after b12x run")
         return output, lse

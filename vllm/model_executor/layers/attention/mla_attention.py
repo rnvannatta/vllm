@@ -1000,6 +1000,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     kv_cache_dtype,
                     k_scale,
                 )
+        _hisparse_sync_debug("after update_kv_cache")
 
     def prepare_kv_cache_update(
         self, attn_metadata: "MLACommonMetadata | None"
@@ -1896,6 +1897,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
             _bmm_with_disjoint_batches(x, self.W_UV, out=out.transpose(0, 1))
+
+
+def _hisparse_sync_debug(tag: str) -> None:
+    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
+    import os
+
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+        torch.cuda.is_current_stream_capturing()
+    ):
+        torch.cuda.synchronize()
+        print(f"HISPARSE_SYNC {tag} ok", flush=True)
 
 
 def unified_mla_kv_cache_update(

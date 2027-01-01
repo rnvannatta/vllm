@@ -675,6 +675,18 @@ class HiSparseConnectorWorker:
             descriptors, descriptor_count, ready_event=ready_event
         )
 
+
+
+def _hisparse_sync_debug(tag: str) -> None:
+    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
+    import os
+
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+        torch.cuda.is_current_stream_capturing()
+    ):
+        torch.cuda.synchronize()
+        print(f"HISPARSE_SYNC {tag} ok", flush=True)
+
     def _enqueue_layer_mirror(self, layer_index: int) -> None:
         handle = self.cache_handles[layer_index]
         if not handle.host_mirror_required:
@@ -698,6 +710,7 @@ class HiSparseConnectorWorker:
             state.event.synchronize()
             self._resolve_row_mirrors(state)
         self._per_layer_mirrored.add(layer_index)
+        _hisparse_sync_debug(f"mirror enqueued layer {layer_index}")
         next_layer = layer_index + 1
         if (
             next_layer < len(self.cache_handles)
