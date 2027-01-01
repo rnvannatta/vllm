@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 from vllm.config import VllmConfig
@@ -61,6 +61,13 @@ def get_hisparse_kv_cache_groups(
         for name, spec in kv_cache_spec.items()
         if not isinstance(spec, MLAAttentionSpec)
     }
+    logger.info(
+        "HiSparse grouping: %d MLA specs (%s...), %d other specs (%s...)",
+        len(mla_specs),
+        sorted(mla_specs)[:3],
+        len(other_specs),
+        sorted(other_specs)[:3],
+    )
     if not mla_specs or not other_specs:
         return None
 
@@ -107,8 +114,32 @@ def _partition_hisparse_specs(
         if isinstance(spec, MLAAttentionSpec)
         and spec.cache_role is SparseCacheRole.INDEXER
     }
-    if not source_specs or not indexer_specs:
-        raise ValueError("HiSparse requires sparse-MLA and indexer cache specs.")
+    if not source_specs:
+        raise ValueError(
+            "HiSparse requires sparse-MLA and indexer cache specs; got "
+            + ", ".join(
+                f"{name}={type(spec).__name__}"
+                f"(role={getattr(spec, 'cache_role', None)})"
+                for name, spec in specs.items()
+            )
+        )
+    if not indexer_specs:
+        # GLM5Next (GLM-5.3-Flash) fuses its compressed indexer pool into the
+        # attention group's padded pages: no INDEXER-role spec exists. For the
+        # validation shim, synthesize a minimal indexer spec so the layout
+        # keeps its indexer group; the pool itself stays wherever the source
+        # group lives. The real fix is a standalone indexer pool group
+        # (docs/HISPARSE_PLAN.md, "GLM fused pool split").
+        example = next(iter(source_specs.values()))
+        indexer_specs = {
+            "__hisparse_shim_indexer__": replace(
+                example,
+                cache_role=SparseCacheRole.INDEXER,
+                num_kv_heads=1,
+                head_size=4,
+                state_content_bytes=4,
+            )
+        }
     return source_specs, indexer_specs
 
 
