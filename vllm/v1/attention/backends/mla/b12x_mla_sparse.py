@@ -41,6 +41,7 @@ from vllm.v1.attention.backend import (
     MLAAttentionImpl,
     MultipleOf,
 )
+from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.sparse_utils import (
     _remap_tiling,
     triton_convert_req_index_to_global_index,
@@ -1253,8 +1254,14 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
     supports_dense_mha_prefill = False
     supports_pcp = False
     # B12X maps selections into caller-owned scratch or uses the indexer's
-    # prepared physical selection. Generic group buffers are never consumed.
+    # prepared physical selection. Generic group buffers are never consumed
+    # unless HiSparse is enabled, where the index group is the only route to
+    # the hot slab; `uses_index_group` is then set per instance in __init__.
     uses_index_group = False
+    # Speculative verify batches are decode-shaped against the hot slab, and
+    # convert_decode_logical_to_physical_topk iterates the verify steps, so
+    # MTP verification can ride the same path as single-token decode.
+    hisparse_supports_multi_token_decode = True
 
     def __init__(
         self,
@@ -1282,6 +1289,19 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
                 "B12X sparse MLA supports decoder self-attention only."
             )
 
+        # The index group must exist before super().__init__ builds it, and the
+        # decision needs the config, which is only current during layer init.
+        # get_current_vllm_config() is the same call the base makes indirectly.
+        hisparse_enabled = False
+        current_config = get_current_vllm_config_or_none()
+        if current_config is not None:
+            attention_config = getattr(current_config, "attention_config", None)
+            hisparse_enabled = (
+                attention_config is not None
+                and attention_config.hisparse_config is not None
+            )
+        self.uses_index_group = hisparse_enabled
+
         super().__init__(
             num_heads,
             head_size,
@@ -1305,6 +1325,13 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
         self._is_glm_dsa = _is_glm_dsa_config(hf_config)
         self._physical_selection_provider = (
             indexer if isinstance(indexer, B12xPhysicalSelectionProvider) else None
+        )
+        # Under HiSparse the index group carries the hot/resident slab and the
+        # provider's source-space selection is not consumable by the kernel.
+        self._hisparse_group = (
+            self.index_group
+            if isinstance(self.index_group, HiSparseMLAIndexGroup)
+            else None
         )
         self.supports_mtp_with_cp_non_trivial_interleave_size = self._is_glm_next
         if self._is_glm_next:
@@ -2197,6 +2224,23 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
         assert self.topk_indices_buffer is not None
         topk_indices = self.topk_indices_buffer[row_start:row_end]
         req_id_per_token = attn_metadata.req_id_per_token[row_start:row_end]
+        if self._hisparse_group is not None:
+            if use_ckv_gather:
+                raise RuntimeError(
+                    "HiSparse does not support the full-CKV gather route."
+                )
+            return self._forward_mqa_hisparse(
+                self._hisparse_group,
+                q_all,
+                topk_indices,
+                attn_metadata,
+                num_tokens,
+                row_start,
+                kv_c_and_k_pe_cache,
+                scratch,
+                input_num_heads,
+                kernel_num_heads,
+            )
         kv_cache_for_run = kv_c_and_k_pe_cache
         if use_ckv_gather:
             gathered_buffer = workspaces[2]
@@ -2319,3 +2363,181 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
             assert lse is not None
             return output, lse
         return output, None
+
+    def _forward_mqa_hisparse(
+        self,
+        group: HiSparseMLAIndexGroup,
+        q_all: torch.Tensor,
+        topk_indices: torch.Tensor,
+        attn_metadata: B12xMLASparseMetadata,
+        num_tokens: int,
+        row_start: int,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        scratch: torch.Tensor,
+        input_num_heads: int,
+        kernel_num_heads: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """forward_mqa against HiSparse-resident KV.
+
+        Decode rows resolve through the index group into the hot slab and run
+        there; prefill rows stage their source rows into a device workspace
+        and run against it. Mixed batches split into the two runs, sequential
+        like the DCP split path, so the shared scratch is reused.
+        """
+        num_decode_tokens = attn_metadata.num_decode_tokens
+        if not self._is_glm_next and 0 < num_decode_tokens < num_tokens:
+            # The DSA flavor binds per-request causal lengths, which cannot be
+            # sliced per row span; DSA under HiSparse stays pure-batch only.
+            raise NotImplementedError(
+                "B12X DSA sparse MLA under HiSparse does not support mixed "
+                "decode and prefill batches."
+            )
+        if num_decode_tokens == 0 or num_decode_tokens == num_tokens:
+            output, lse = self._hisparse_run_rows(
+                group,
+                q_all[:num_tokens],
+                topk_indices,
+                attn_metadata,
+                num_tokens,
+                row_start,
+                kv_c_and_k_pe_cache,
+                scratch,
+                is_decode=num_decode_tokens > 0,
+            )
+            return self._hisparse_pack_output(
+                output, lse, input_num_heads, kernel_num_heads
+            )
+
+        # Mixed batch: decode rows are ordered first. Output rows keep batch
+        # order, and LSE follows only when the decode kernel was asked for it.
+        decode_out, decode_lse = self._hisparse_run_rows(
+            group,
+            q_all[:num_decode_tokens],
+            topk_indices[:num_decode_tokens],
+            attn_metadata,
+            num_decode_tokens,
+            row_start,
+            kv_c_and_k_pe_cache,
+            scratch,
+            is_decode=True,
+        )
+        prefill_out, prefill_lse = self._hisparse_run_rows(
+            group,
+            q_all[num_decode_tokens:],
+            topk_indices[num_decode_tokens:],
+            attn_metadata,
+            num_tokens - num_decode_tokens,
+            row_start + num_decode_tokens,
+            kv_c_and_k_pe_cache,
+            scratch,
+            is_decode=False,
+        )
+        out = torch.empty(
+            (num_tokens, *decode_out.shape[1:]),
+            dtype=decode_out.dtype,
+            device=decode_out.device,
+        )
+        out[:num_decode_tokens].copy_(decode_out)
+        out[num_decode_tokens:].copy_(prefill_out)
+        lse: torch.Tensor | None = None
+        if decode_lse is not None:
+            assert prefill_lse is not None
+            lse = torch.empty(
+                (num_tokens, *decode_lse.shape[1:]),
+                dtype=decode_lse.dtype,
+                device=decode_lse.device,
+            )
+            lse[:num_decode_tokens].copy_(decode_lse)
+            lse[num_decode_tokens:].copy_(prefill_lse)
+        return self._hisparse_pack_output(out, lse, input_num_heads, kernel_num_heads)
+
+    def _hisparse_pack_output(
+        self,
+        output: torch.Tensor,
+        lse: torch.Tensor | None,
+        input_num_heads: int,
+        kernel_num_heads: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if kernel_num_heads != input_num_heads:
+            output = _packed_heads(output, input_num_heads)
+            if lse is not None:
+                lse = _packed_heads(lse, input_num_heads)
+        if self.need_to_return_lse_for_decode:
+            assert lse is not None
+            return output, lse
+        return output, None
+
+    def _hisparse_run_rows(
+        self,
+        group: HiSparseMLAIndexGroup,
+        q_rows: torch.Tensor,
+        topk_rows: torch.Tensor,
+        attn_metadata: B12xMLASparseMetadata,
+        num_rows: int,
+        row_start: int,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        scratch: torch.Tensor,
+        *,
+        is_decode: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Bind and run one row span against its HiSparse read target."""
+        if is_decode:
+            run_plan = self._plan(("decode", num_rows))
+            selected_indices, selected_lengths = (
+                group.convert_decode_logical_to_physical_topk(
+                    self.index_group_index,
+                    topk_rows,
+                    attn_metadata,
+                    return_valid_counts=True,
+                )
+            )
+            kv_for_run: torch.Tensor = group.physical_kv_cache(self.index_group_index)
+        else:
+            run_plan = self._plan(("extend", self._max_tokens))
+            staged_cache, staged_block_table, staged_req_ids = (
+                group.stage_prefill_rows(
+                    self.index_group_index, kv_c_and_k_pe_cache, attn_metadata
+                )
+            )
+            block_stride_rows = _selected_index_block_stride_rows(
+                staged_cache,
+                block_size=attn_metadata.block_size,
+            )
+            selected_indices, selected_lengths = (
+                triton_convert_req_index_to_global_index(
+                    staged_req_ids,
+                    staged_block_table,
+                    topk_rows,
+                    BLOCK_SIZE=attn_metadata.block_size,
+                    BLOCK_STRIDE_ROWS=block_stride_rows,
+                    NUM_TOPK_TOKENS=topk_rows.shape[1],
+                    return_valid_counts=True,
+                    compact_valid_to_front=False,
+                )
+            )
+            kv_for_run = staged_cache
+        # GLM5Next binds per-token causal lengths for every route; the DSA
+        # flavor binds per-request seq lens, so it is not split under HiSparse
+        # (see _forward_mqa_hisparse) and keeps whole-batch shapes here.
+        if self._is_glm_next:
+            cache_seq_lens = attn_metadata.cache_seq_lens_per_token[
+                row_start : row_start + num_rows
+            ].contiguous()
+        else:
+            assert attn_metadata.seq_lens is not None
+            cache_seq_lens = attn_metadata.seq_lens[
+                : attn_metadata.num_reqs
+            ].contiguous()
+        binding = self._bind(
+            run_plan,
+            scratch=scratch,
+            q=q_rows,
+            kv_cache=kv_for_run,
+            selected_indices=selected_indices,
+            cache_lengths=cache_seq_lens,
+            selected_lengths=selected_lengths,
+        )
+        result = self._run(binding)
+        # The extend kernel returns LSE even when decode does not request it.
+        output, lse = result if isinstance(result, tuple) else (result, None)
+        return output, lse
