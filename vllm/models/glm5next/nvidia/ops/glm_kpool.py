@@ -620,7 +620,9 @@ def _expand_c4_block_table_kernel(
         mask=mask & (source_col < source_width),
         other=-1,
     ).to(tl.int64)
-    child_page_id = parent_page * parent_stride_pages.to(tl.int64) + child_page
+    # parent_stride_pages may arrive as a specialized constexpr (value 1),
+    # which has no .to(); int64 * int promotes in place.
+    child_page_id = parent_page * parent_stride_pages + child_page
     child_page_id = tl.where(parent_page >= 0, child_page_id, -1)
     tl.store(output + row * output_stride + output_col, child_page_id, mask=mask)
 
@@ -745,7 +747,9 @@ def _prepare_c4_decode_metadata_kernel(
         mask=mask & (source_col < source_width),
         other=-1,
     ).to(tl.int64)
-    child_page_id = parent_page * parent_stride_pages.to(tl.int64) + child_page
+    # parent_stride_pages may arrive as a specialized constexpr (value 1),
+    # which has no .to(); int64 * int promotes in place.
+    child_page_id = parent_page * parent_stride_pages + child_page
     child_page_id = tl.where(parent_page >= 0, child_page_id, -1)
     tl.store(
         output_table + row * output_stride + output_col,
