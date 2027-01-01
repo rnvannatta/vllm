@@ -189,6 +189,16 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         if kv_cache_dtype == "fp8_ds_mla":
             row_width = FP8_DS_MLA_ROW_BYTES
             kv_dtype = torch.uint8
+            # GLM-5.3-Flash packs the same fp8_ds_mla layout into a narrower
+            # record; the DeepSeek width is not its record size. Lazy import:
+            # b12x_mla_sparse imports this module.
+            from vllm.v1.attention.backends.mla.b12x_mla_sparse import (
+                _GLM_NEXT_CACHE_RECORD_BYTES,
+                _is_glm_next_config,
+            )
+
+            if _is_glm_next_config(vllm_config.model_config.hf_text_config):
+                row_width = _GLM_NEXT_CACHE_RECORD_BYTES
         else:
             from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 

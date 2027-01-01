@@ -300,11 +300,18 @@ class Glm5NextPooledIndexer(nn.Module):
         self.pool_cache: Glm5NextPoolCache | None = None
         self.pool_layer_name: str | None = None
         if attention_config is not None and attention_config.hisparse_config is not None:
-            self.pool_cache = Glm5NextPoolCache(
+            pool_cache = Glm5NextPoolCache(
                 prefix=f"{prefix}.pool_cache",
                 cache_config=cache_config,
             )
-            self.pool_layer_name = self.pool_cache.prefix
+            # Store the reference through object.__setattr__: nn.Module
+            # intercepts Module assignment into _modules and drops the
+            # __dict__ entry, which would make every read fall back to the
+            # class default (None). The pool layer keeps no parameters, so
+            # skipping submodule registration is harmless; it registers
+            # itself in the static forward context for spec collection.
+            object.__setattr__(self, "pool_cache", pool_cache)
+            self.pool_layer_name = pool_cache.prefix
 
     @property
     def _aligned_max_seq_len(self) -> int:
