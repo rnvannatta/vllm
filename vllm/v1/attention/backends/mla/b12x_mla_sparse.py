@@ -1577,6 +1577,21 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
         # Selection reads the real cache.  Page zero is a legal physical page
         # and avoids a synthetic cache or a pool-sized checkpoint.
         kv_cache = self._bound_kv_cache
+        if kv_cache.device.type != "cuda":
+            # HiSparse host-resident source: the serving read target is the
+            # CUDA hot slab, so warm up against it.
+            hot = None
+            hisparse_group = getattr(self, "_hisparse_group", None)
+            if hisparse_group is not None:
+                try:
+                    hot = hisparse_group.physical_kv_cache(self.index_group_index)
+                except (AssertionError, RuntimeError, IndexError):
+                    hot = None
+            if hot is None or hot.device.type != "cuda" or hot.numel() == 0:
+                raise PreparationResourceUnavailableError(
+                    "HiSparse hot slab is not bound for the warmup"
+                )
+            kv_cache = hot
         selected = torch.zeros(
             (rows, int(caps.max_width)), dtype=torch.int32, device=caps.device
         )
