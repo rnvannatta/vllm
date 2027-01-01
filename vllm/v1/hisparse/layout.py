@@ -91,6 +91,21 @@ def get_hisparse_kv_cache_groups(
     return groups
 
 
+def _hisparse_selection_width(vllm_config: VllmConfig) -> int:
+    """The selection-buffer width the runtime resolves the hot buffer from.
+
+    B12X GLM5Next selects over index_topk + index_kpool - 1 tokens (the
+    pool-expanded tail); models without a compressed pool select over
+    index_topk. The layout must size hot blocks from the same width the
+    index group's logical top-k buffer carries, or the hot block table
+    comes up one block short.
+    """
+    hf_config = vllm_config.model_config.hf_config
+    index_topk = int(hf_config.index_topk)
+    kpool = int(getattr(hf_config, "index_kpool", 0) or 0)
+    return index_topk + max(kpool - 1, 0)
+
+
 def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
     host_pool_gib = hisparse_host_pool_gib(vllm_config.kv_transfer_config)
     if host_pool_gib is None:
@@ -199,7 +214,7 @@ def create_hisparse_layout(
 
     config = ResolvedHiSparseConfig.from_vllm_config(
         vllm_config,
-        vllm_config.model_config.hf_config.index_topk,
+        _hisparse_selection_width(vllm_config),
         gpu_block_size,
     )
     assert config is not None
