@@ -429,20 +429,37 @@ class Glm5NextPooledIndexer(nn.Module):
         pool_cache = self.pool_cache.kv_cache
         if pool_cache.numel() == 0:
             raise RuntimeError("GLM standalone pool cache is not bound")
+        if tuple(pool_cache.shape[1:]) != (
+            self.block_size // _POOL_SIZE,
+            _INDEX_CACHE_WIDTH,
+        ):
+            raise ValueError(
+                "GLM standalone pool cache must have shape "
+                f"[blocks, {self.block_size // _POOL_SIZE}, "
+                f"{_INDEX_CACHE_WIDTH}], got shape={tuple(pool_cache.shape)}."
+            )
+        # The C4 kernels address 64-row pages; a manager block holds
+        # block_size // 256 of them contiguously.
+        subpages_per_parent = self.block_size // (_POOL_SIZE * _INDEX_PAGE_SIZE)
+        index_cache = pool_cache.as_strided(
+            (pool_cache.shape[0] * subpages_per_parent, _INDEX_PAGE_SIZE, _INDEX_CACHE_WIDTH),
+            (_INDEX_PAGE_BYTES, _INDEX_CACHE_WIDTH, 1),
+        )
         parent_table_width = self._max_parent_table_width(
             self._aligned_max_seq_len,
             self.block_size,
             self.dcp_world_size,
         )
-        self.scratch.bind_tables(parent_table_width, pool_cache.device)
-        self._index_cache = pool_cache
+        pool_table_width = parent_table_width * subpages_per_parent
+        self.scratch.bind_tables(pool_table_width, pool_cache.device)
+        self._index_cache = index_cache
         self._parent_table_width = parent_table_width
-        self._subpages_per_parent = 1
+        self._subpages_per_parent = subpages_per_parent
         self._parent_stride_pages = 1
         self.indexer_op.set_b12x_index_cache(
-            pool_cache,
+            index_cache,
             num_q_heads=_INDEX_HEADS,
-            max_page_table_width=parent_table_width,
+            max_page_table_width=pool_table_width,
             score_output=self.dcp_world_size > 1,
         )
 
