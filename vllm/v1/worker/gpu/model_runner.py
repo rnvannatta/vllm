@@ -32,7 +32,7 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import (
     get_dcp_group,
@@ -603,7 +603,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return encoder_runner.get_encoder_timing_stats()
 
     def get_kv_cache_spec(self):
-        return get_kv_cache_spec(self.vllm_config)
+        # customize_spec implementations read the ambient config; keep it
+        # current here the same way model loading does.
+        with set_current_vllm_config(self.vllm_config):
+            return get_kv_cache_spec(self.vllm_config)
 
     def initialize_kv_cache(
         self,
