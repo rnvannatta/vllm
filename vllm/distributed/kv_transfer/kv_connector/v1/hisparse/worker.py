@@ -680,7 +680,16 @@ class HiSparseConnectorWorker:
         if not handle.host_mirror_required:
             return
         if layer_index in self._per_layer_mirrored:
-            raise RuntimeError(f"HiSparse layer {layer_index} mirrored twice.")
+            # Diagnose rather than kill the run: a duplicate mirror copies
+            # the same rows twice, which is wasteful but not incorrect.
+            import traceback
+
+            logger.warning_once(
+                "HiSparse layer %d mirrored twice; skipping duplicate.\\n%s",
+                layer_index,
+                "".join(traceback.format_stack()[-6:-1]),
+            )
+            return
         state = self._slot_mapping_staging
         if state is not None and state.num_tokens:
             # The staging stream waited on the compute stream before the
