@@ -164,9 +164,6 @@ class SparseMLAIndexGroup:
         return physical_topk_indices
 
 
-@dataclass
-
-
 def _hisparse_sync_debug(tag: str) -> None:
     """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
     import os
@@ -177,6 +174,8 @@ def _hisparse_sync_debug(tag: str) -> None:
         torch.cuda.synchronize()
         print(f"HISPARSE_SYNC {tag} ok", flush=True)
 
+
+@dataclass
 class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
     """Sparse index group with per-layer host-backed KV caches."""
 
