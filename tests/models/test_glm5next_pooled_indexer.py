@@ -173,6 +173,9 @@ def test_glm53_adaptive_sparse_metadata_replays_device_boundaries(
     builder.use_pcp = False
     builder.reorder_batch_threshold = 128
     builder._prefill_backend = None
+    builder.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None)
+    )
     builder.topk_tokens = 2048
     builder.cp_kv_cache_interleave_size = 4
     builder.kv_cache_spec = SimpleNamespace(block_size=256)
