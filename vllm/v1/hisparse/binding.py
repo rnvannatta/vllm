@@ -90,6 +90,10 @@ def allocate_hisparse_kv_caches(
     backing = host_pool.allocate(host_size)
     (host_group_id,) = kv_cache_config.host_group_ids
     host_spec = kv_cache_config.kv_cache_groups[host_group_id].kv_cache_spec
+    # Host tensors were laid out with KVCacheLayout.LBNHC in
+    # get_hisparse_kv_cache_config; the device-resolved layout (BLHNC for
+    # GLM) interleaves layers inside blocks, which the flat host backing
+    # does not follow.
     for tensor in host_tensors:
         spec = (
             host_spec.kv_cache_specs[tensor.layers[0]]
@@ -103,7 +107,7 @@ def allocate_hisparse_kv_caches(
             backing,
             spec,
             kv_cache_config.num_blocks_of(tensor),
-            layout,
+            KVCacheLayout.LBNHC,
             tensor,
             kernel_block_size=kernel_block_size,
         )
