@@ -378,19 +378,33 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
 
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
-        if num_prefills > 0 and self._prefill_backend is not None:
+        # HiSparse stages prefill rows through its own gather plan even when
+        # the layer has no dense-MHA prefill backend (B12X GLM): the staged
+        # rows run through the top-k MQA extend path.
+        hisparse_staged_prefill = (
+            self._prefill_backend is None
+            and self.vllm_config.attention_config.hisparse_config is not None
+        )
+        if num_prefills > 0 and (
+            self._prefill_backend is not None or hisparse_staged_prefill
+        ):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
             prefill_max_seq_len = int(
                 seq_lens_cpu[num_decodes : num_decodes + num_prefills].max().item()
             )
             block_table = common_attn_metadata.block_table_tensor[num_decodes:, ...]
-            chunked_context = self._build_chunked_context_fields(
-                common_attn_metadata,
-                num_decodes,
-                num_prefills,
-                prefill_query_lens_cpu,
-            )
+            if self._prefill_backend is not None:
+                chunked_context = self._build_chunked_context_fields(
+                    common_attn_metadata,
+                    num_decodes,
+                    num_prefills,
+                    prefill_query_lens_cpu,
+                )
+            else:
+                # The staged extend path covers whole requests; it needs no
+                # dense-MHA chunked-context workspace.
+                chunked_context = None
             staging_plan = None
             if self.vllm_config.attention_config.hisparse_config is not None:
                 prefill_seq_lens_cpu = seq_lens_cpu[
@@ -420,7 +434,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 output_dtype=self.model_config.dtype,
                 prefill_backend=self._prefill_backend,
                 use_dense_mha=(
-                    _use_dense_mha_prefill(
+                    self._prefill_backend is not None
+                    and _use_dense_mha_prefill(
                         self.vllm_config, prefill_max_seq_len, self.topk_tokens
                     )
                     # Dense MHA cannot be used under PCP+DCP.
@@ -429,7 +444,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 topk_mask_workspace=self.topk_mask_workspace,
                 host_staging_plan=staging_plan,
             )
-            self._prefill_backend.prepare_metadata(prefill)
+            if self._prefill_backend is not None:
+                self._prefill_backend.prepare_metadata(prefill)
 
         return self.metadata_cls(  # type: ignore[call-arg]
             num_reqs=common_attn_metadata.num_reqs,
