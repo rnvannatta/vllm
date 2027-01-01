@@ -593,11 +593,23 @@ class B12xMLASparseBackend(AttentionBackend):
             if spec.cache_dtype_str == "nvfp4_ds_mla"
             else _GLM_NEXT_CACHE_RECORD_BYTES
         )
+        # Under HiSparse the fused FP8 pooled-index tail must leave the
+        # attention pages: the source group goes host-resident and the pool
+        # becomes a standalone device-resident INDEXER group.
+        hisparse_enabled = False
+        config = get_current_vllm_config_or_none()
+        attention_config = getattr(config, "attention_config", None)
+        hisparse_enabled = (
+            attention_config is not None
+            and attention_config.hisparse_config is not None
+        )
         return replace(
             spec,
             state_content_bytes=record_bytes,
             alignment=_GLM_NEXT_INDEX_PAGE_BYTES,
-            page_tail_bytes_per_token=_GLM_NEXT_INDEX_TAIL_BYTES_PER_TOKEN,
+            page_tail_bytes_per_token=(
+                0 if hisparse_enabled else _GLM_NEXT_INDEX_TAIL_BYTES_PER_TOKEN
+            ),
             model_version="glm5_next",
         )
 
@@ -705,27 +717,7 @@ class B12xGLM5NextMLASparseBackend(B12xMLASparseBackend):
                 "B12X GLM5Next sparse MLA requires an MLAAttentionSpec, got "
                 f"{type(spec).__name__}."
             )
-        return super().customize_spec(
-            replace(
-                spec,
-                model_version="glm5_next",
-                # Under HiSparse the fused FP8 pooled-index tail must leave the
-                # attention pages: the source group goes host-resident and the
-                # pool becomes a standalone device-resident INDEXER group.
-                page_tail_bytes_per_token=cls._glm_next_index_tail_bytes(spec),
-            )
-        )
-
-    @classmethod
-    def _glm_next_index_tail_bytes(cls, spec: AttentionSpec) -> int:
-        vllm_config = get_current_vllm_config_or_none()
-        attention_config = getattr(vllm_config, "attention_config", None)
-        if (
-            attention_config is not None
-            and attention_config.hisparse_config is not None
-        ):
-            return 0
-        return _GLM_NEXT_INDEX_TAIL_BYTES_PER_TOKEN
+        return super().customize_spec(replace(spec, model_version="glm5_next"))
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
