@@ -41,6 +41,7 @@ from .ops.glm_kpool import (
     prepare_c4_decode_metadata,
     update_decode_pools,
 )
+from .pool_cache import Glm5NextPoolCache
 
 _INDEX_HEADS = 32
 _INDEX_HEAD_DIM = 128
@@ -104,6 +105,10 @@ class Glm5NextIndexerScratch(nn.Module):
 
 class Glm5NextPooledIndexer(nn.Module):
     """Produce GLM C4 pools, select them with b12x, and expand token IDs."""
+
+    # Class defaults so hand-built instances (tests, __new__) see them.
+    pool_cache: Glm5NextPoolCache | None = None
+    pool_layer_name: str | None = None
 
     def __init__(
         self,
@@ -286,6 +291,20 @@ class Glm5NextPooledIndexer(nn.Module):
         self._subpages_per_parent = 0
         self._parent_stride_pages = 0
         self._main_cache_num_blocks = 0
+        # Under HiSparse the compressed pool cannot ride the attention group's
+        # padded pages (the source group goes host-resident, and the indexer
+        # re-reads the whole pool every step). Register a standalone
+        # INDEXER-role pool layer per DSA layer so the layout forms a
+        # device-resident pool group instead.
+        attention_config = getattr(vllm_config, "attention_config", None)
+        self.pool_cache: Glm5NextPoolCache | None = None
+        self.pool_layer_name: str | None = None
+        if attention_config is not None and attention_config.hisparse_config is not None:
+            self.pool_cache = Glm5NextPoolCache(
+                prefix=f"{prefix}.pool_cache",
+                cache_config=cache_config,
+            )
+            self.pool_layer_name = self.pool_cache.prefix
 
     @property
     def _aligned_max_seq_len(self) -> int:
@@ -372,8 +391,15 @@ class Glm5NextPooledIndexer(nn.Module):
 
     def bind_main_kv_cache(self, main_cache: torch.Tensor) -> None:
         self._physical_selection_plan = None
+        self.block_size = int(main_cache.shape[1])
+        self._main_cache_num_blocks = int(main_cache.shape[0])
+        if self.pool_cache is not None:
+            # Standalone pool: the pool layer holds the compressed pool; bind
+            # its tables and C4 storage instead of the fused-page view.
+            self._bind_standalone_pool()
+            return
         index_cache, subpages, parent_stride_pages = self._index_cache_view(main_cache)
-        block_size = int(main_cache.shape[1])
+        block_size = self.block_size
         parent_table_width = self._max_parent_table_width(
             self._aligned_max_seq_len,
             block_size,
@@ -385,14 +411,33 @@ class Glm5NextPooledIndexer(nn.Module):
         self._parent_table_width = parent_table_width
         self._subpages_per_parent = subpages
         self._parent_stride_pages = parent_stride_pages
-        self._main_cache_num_blocks = int(main_cache.shape[0])
         self.indexer_op.set_b12x_index_cache(
             index_cache,
             num_q_heads=_INDEX_HEADS,
             max_page_table_width=pool_table_width,
             score_output=self.dcp_world_size > 1,
         )
-        self.block_size = block_size
+
+    def _bind_standalone_pool(self) -> None:
+        pool_cache = self.pool_cache.kv_cache
+        if pool_cache.numel() == 0:
+            raise RuntimeError("GLM standalone pool cache is not bound")
+        parent_table_width = self._max_parent_table_width(
+            self._aligned_max_seq_len,
+            self.block_size,
+            self.dcp_world_size,
+        )
+        self.scratch.bind_tables(parent_table_width, pool_cache.device)
+        self._index_cache = pool_cache
+        self._parent_table_width = parent_table_width
+        self._subpages_per_parent = 1
+        self._parent_stride_pages = 1
+        self.indexer_op.set_b12x_index_cache(
+            pool_cache,
+            num_q_heads=_INDEX_HEADS,
+            max_page_table_width=parent_table_width,
+            score_output=self.dcp_world_size > 1,
+        )
 
     def unbind_main_kv_cache(self) -> None:
         self.indexer_op.clear_b12x_index_cache()
@@ -555,6 +600,11 @@ class Glm5NextPooledIndexer(nn.Module):
         )
         if main_metadata is None:
             raise RuntimeError("GLM selector metadata is incomplete")
+        pool_metadata = None
+        if self.pool_cache is not None:
+            pool_metadata = raw_metadata.get(self.pool_layer_name)
+            if pool_metadata is None:
+                raise RuntimeError("GLM standalone pool metadata is incomplete")
         index_cache = self._index_cache
         if index_cache is None:
             raise RuntimeError("GLM selector cache is not bound")
@@ -568,7 +618,13 @@ class Glm5NextPooledIndexer(nn.Module):
                 "GLM selector token counts are inconsistent: "
                 f"decode={decode_rows}, live={live_rows}, capacity={rows}"
             )
-        actual_table_width = int(main_metadata.block_table.shape[1])
+        actual_table_width = int(
+            (
+                pool_metadata.block_table
+                if pool_metadata is not None
+                else main_metadata.block_table
+            ).shape[1]
+        )
         if actual_table_width < self._parent_table_width:
             raise RuntimeError(
                 "GLM selector block table is narrower than the runtime context: "
@@ -585,6 +641,12 @@ class Glm5NextPooledIndexer(nn.Module):
             if self._physical_selection_plan is None:
                 raise RuntimeError("GLM physical selection has not been declared")
 
+        standalone_pool = pool_metadata is not None
+        write_slots = (
+            pool_metadata.slot_mapping[:rows]
+            if standalone_pool
+            else main_metadata.slot_mapping[:rows]
+        )
         update_decode_pools(
             index_cache,
             self._tail,
@@ -593,15 +655,22 @@ class Glm5NextPooledIndexer(nn.Module):
             normalized_key,
             gate,
             self.index_kpool_compress_ape,
-            main_metadata.slot_mapping[:rows],
+            write_slots,
             positions,
             num_reqs,
             num_decode_requests=num_decodes,
             max_query_len=int(main_metadata.max_query_len),
-            model_block_size=self.block_size,
-            parent_stride_pages=self._parent_stride_pages,
+            # Standalone pool slots are already pool-row addresses; the fused
+            # path passes packed main-cache slots for the parent arithmetic.
+            model_block_size=None if standalone_pool else self.block_size,
+            parent_stride_pages=(
+                None if standalone_pool else self._parent_stride_pages
+            ),
         )
-        parent_table = main_metadata.block_table[:num_reqs, : self._parent_table_width]
+        pool_table = (
+            pool_metadata.block_table if standalone_pool else main_metadata.block_table
+        )
+        parent_table = pool_table[:num_reqs, : self._parent_table_width]
         seq_lens = self.scratch.pool_seq_lens[:live_rows]
         decode_table = self.scratch.decode_block_table[:decode_rows]
         if decode_only:

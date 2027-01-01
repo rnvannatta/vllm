@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import cast
 
 from vllm.config import VllmConfig
@@ -51,20 +51,26 @@ def get_hisparse_kv_cache_groups(
     if attention_config is None or attention_config.hisparse_config is None:
         return None
 
-    mla_specs: dict[str, KVCacheSpec] = {
-        name: spec
-        for name, spec in kv_cache_spec.items()
-        if isinstance(spec, MLAAttentionSpec)
-    }
-    other_specs = {
-        name: spec
-        for name, spec in kv_cache_spec.items()
-        if not isinstance(spec, MLAAttentionSpec)
-    }
+    mla_specs: dict[str, KVCacheSpec] = {}
+    indexer_specs: dict[str, KVCacheSpec] = {}
+    other_specs: dict[str, KVCacheSpec] = {}
+    for name, spec in kv_cache_spec.items():
+        if (
+            isinstance(spec, MLAAttentionSpec)
+            and spec.cache_role is SparseCacheRole.INDEXER
+        ):
+            indexer_specs[name] = spec
+        elif isinstance(spec, MLAAttentionSpec):
+            mla_specs[name] = spec
+        else:
+            other_specs[name] = spec
     logger.info(
-        "HiSparse grouping: %d MLA specs (%s...), %d other specs (%s...)",
+        "HiSparse grouping: %d MLA specs (%s...), %d indexer specs (%s...), "
+        "%d other specs (%s...)",
         len(mla_specs),
         sorted(mla_specs)[:3],
+        len(indexer_specs),
+        sorted(indexer_specs)[:3],
         len(other_specs),
         sorted(other_specs)[:3],
     )
@@ -76,7 +82,13 @@ def get_hisparse_kv_cache_groups(
     mla_group_spec = UniformTypeKVCacheSpecs.from_specs(mla_specs)
     assert mla_group_spec is not None
     mla_group = KVCacheGroupSpec(list(mla_specs), mla_group_spec)
-    return [mla_group, *get_kv_cache_groups(vllm_config, other_specs)]
+    groups = [mla_group]
+    if indexer_specs:
+        indexer_group_spec = UniformTypeKVCacheSpecs.from_specs(indexer_specs)
+        assert indexer_group_spec is not None
+        groups.append(KVCacheGroupSpec(list(indexer_specs), indexer_group_spec))
+    groups.extend(get_kv_cache_groups(vllm_config, other_specs))
+    return groups
 
 
 def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
@@ -86,60 +98,71 @@ def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
     return int(host_pool_gib * 2**30)
 
 
+def _group_member_specs(group: KVCacheGroupSpec) -> dict[str, KVCacheSpec]:
+    spec = group.kv_cache_spec
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return dict(spec.kv_cache_specs)
+    if len(group.layer_names) == 1:
+        return {group.layer_names[0]: spec}
+    return {name: spec for name in group.layer_names}
+
+
+def _split_hisparse_groups(
+    groups: list[KVCacheGroupSpec],
+) -> tuple[
+    dict[str, MLAAttentionSpec],
+    dict[str, MLAAttentionSpec],
+    list[KVCacheGroupSpec],
+]:
+    """Split groups into sparse-MLA source specs, indexer specs, and the rest.
+
+    GLM-5.3-Flash under HiSparse registers a standalone INDEXER-role pool
+    layer per DSA layer (docs/HISPARSE_PLAN.md, "GLM fused pool split"), so
+    the indexer specs arrive as their own cache group instead of being fused
+    into the attention group's padded pages.
+    """
+    source_specs: dict[str, MLAAttentionSpec] = {}
+    indexer_specs: dict[str, MLAAttentionSpec] = {}
+    other_groups: list[KVCacheGroupSpec] = []
+    for group in groups:
+        specs = _group_member_specs(group)
+        for name, spec in specs.items():
+            if (
+                isinstance(spec, MLAAttentionSpec)
+                and spec.model_version == "deepseek_v4"
+            ):
+                raise ValueError("HiSparse does not support DeepSeek V4.")
+        sparse = {
+            name: spec
+            for name, spec in specs.items()
+            if isinstance(spec, MLAAttentionSpec)
+            and spec.cache_role is SparseCacheRole.SPARSE
+        }
+        indexer = {
+            name: spec
+            for name, spec in specs.items()
+            if isinstance(spec, MLAAttentionSpec)
+            and spec.cache_role is SparseCacheRole.INDEXER
+        }
+        if not sparse and not indexer:
+            other_groups.append(group)
+            continue
+        # A group may carry both roles (DeepSeek-style layouts group the
+        # indexer cache with its MLA layer); decompose it by role.
+        source_specs.update(sparse)
+        indexer_specs.update(indexer)
+    return source_specs, indexer_specs, other_groups
+
+
 def _partition_hisparse_specs(
     groups: list[KVCacheGroupSpec],
 ) -> tuple[dict[str, MLAAttentionSpec], dict[str, MLAAttentionSpec]]:
-    group_spec = groups[0].kv_cache_spec
-    if not isinstance(group_spec, UniformTypeKVCacheSpecs):
-        raise ValueError("HiSparse requires uniform sparse-MLA cache specs.")
-
-    specs = group_spec.kv_cache_specs
-    if any(
-        isinstance(spec, MLAAttentionSpec) and spec.model_version == "deepseek_v4"
-        for spec in specs.values()
-    ):
-        raise ValueError("HiSparse does not support DeepSeek V4.")
-    if not all(isinstance(spec, MLAAttentionSpec) for spec in specs.values()):
-        raise ValueError("HiSparse requires its first cache group to contain MLA only.")
-
-    source_specs = {
-        name: spec
-        for name, spec in specs.items()
-        if isinstance(spec, MLAAttentionSpec)
-        and spec.cache_role is SparseCacheRole.SPARSE
-    }
-    indexer_specs = {
-        name: spec
-        for name, spec in specs.items()
-        if isinstance(spec, MLAAttentionSpec)
-        and spec.cache_role is SparseCacheRole.INDEXER
-    }
+    source_specs, indexer_specs, _ = _split_hisparse_groups(groups)
     if not source_specs:
         raise ValueError(
-            "HiSparse requires sparse-MLA and indexer cache specs; got "
-            + ", ".join(
-                f"{name}={type(spec).__name__}"
-                f"(role={getattr(spec, 'cache_role', None)})"
-                for name, spec in specs.items()
-            )
+            "HiSparse requires sparse-MLA and indexer cache specs; got no "
+            "SPARSE-role specs."
         )
-    if not indexer_specs:
-        # GLM5Next (GLM-5.3-Flash) fuses its compressed indexer pool into the
-        # attention group's padded pages: no INDEXER-role spec exists. For the
-        # validation shim, synthesize a minimal indexer spec so the layout
-        # keeps its indexer group; the pool itself stays wherever the source
-        # group lives. The real fix is a standalone indexer pool group
-        # (docs/HISPARSE_PLAN.md, "GLM fused pool split").
-        example = next(iter(source_specs.values()))
-        indexer_specs = {
-            "__hisparse_shim_indexer__": replace(
-                example,
-                cache_role=SparseCacheRole.INDEXER,
-                num_kv_heads=1,
-                head_size=4,
-                state_content_bytes=4,
-            )
-        }
     return source_specs, indexer_specs
 
 
@@ -147,12 +170,12 @@ def get_hisparse_gpu_memory_usage(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int:
-    _, indexer_specs = _partition_hisparse_specs(kv_cache_groups)
+    _, indexer_specs, other_groups = _split_hisparse_groups(kv_cache_groups)
     return sum(
         spec.max_memory_usage_bytes(vllm_config) for spec in indexer_specs.values()
     ) + sum(
         group.kv_cache_spec.max_memory_usage_bytes(vllm_config)
-        for group in kv_cache_groups[1:]
+        for group in other_groups
     )
 
 
@@ -161,7 +184,12 @@ def create_hisparse_layout(
     groups: list[KVCacheGroupSpec],
     host_budget: int,
 ) -> HiSparseLayout:
-    source_specs, indexer_specs = _partition_hisparse_specs(groups)
+    source_specs, indexer_specs, other_groups = _split_hisparse_groups(groups)
+    if not indexer_specs:
+        raise ValueError(
+            "HiSparse requires an indexer cache group; got no INDEXER-role "
+            "specs."
+        )
     block_sizes = {
         spec.block_size for spec in (*source_specs.values(), *indexer_specs.values())
     }
@@ -255,7 +283,7 @@ def create_hisparse_layout(
         host_resident=True,
         enable_kv_transfer=True,
     )
-    regular_groups = groups[1:]
+    regular_groups = other_groups
     gpu_groups = [indexer_group, *resident_groups, *hot_groups, *regular_groups]
 
     shared_host_pool = use_shared_hisparse_host_pool(vllm_config)

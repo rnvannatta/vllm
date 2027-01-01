@@ -304,6 +304,7 @@ def _prefill_pool_kernel(
     TAIL_CAPACITY: tl.constexpr,
     FP8_MAX: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    PACKED_MAIN_SLOTS: tl.constexpr,
 ):
     request = request_offset + tl.program_id(0)
     pool_ordinal = tl.program_id(1)
@@ -324,14 +325,18 @@ def _prefill_pool_kernel(
         slot_mapping + completion_row, mask=write_pool, other=-1
     ).to(tl.int64)
     write_pool &= main_cache_location >= 0
-    parent_page = main_cache_location // model_block_size
-    model_page_offset = main_cache_location - parent_page * model_block_size
-    pool_offset = model_page_offset // POOL_SIZE
-    child_page = pool_offset // PAGE_SIZE
-    child_offset = pool_offset - child_page * PAGE_SIZE
-    cache_location = (
-        parent_page * parent_stride_pages + child_page
-    ) * PAGE_SIZE + child_offset
+    if PACKED_MAIN_SLOTS:
+        parent_page = main_cache_location // model_block_size
+        model_page_offset = main_cache_location - parent_page * model_block_size
+        pool_offset = model_page_offset // POOL_SIZE
+        child_page = pool_offset // PAGE_SIZE
+        child_offset = pool_offset - child_page * PAGE_SIZE
+        cache_location = (
+            parent_page * parent_stride_pages + child_page
+        ) * PAGE_SIZE + child_offset
+    else:
+        # Standalone pool slots are pool-row addresses already.
+        cache_location = main_cache_location
 
     dim = tl.arange(0, BLOCK_D)
     dim_mask = dim < HEAD_DIM
@@ -491,8 +496,9 @@ def update_decode_pools(
 
     Decode and speculative-decode requests retain ordered row processing. Prefill
     requests use one program per completed pool and a separate final-tail update;
-    their positions must be consecutive within each request, as required by the
-    packed GLM MLA cache contract.
+    their positions must be consecutive within each request. Packed mode maps
+    main-cache slots through the fused-page parent arithmetic; standalone mode
+    consumes pool-group slots directly.
     """
     if num_requests <= 0:
         return
@@ -519,8 +525,6 @@ def update_decode_pools(
     if not 0 <= num_decode_requests <= num_requests:
         raise ValueError("GLM decode request count exceeds the request batch")
     num_prefill_requests = num_requests - num_decode_requests
-    if num_prefill_requests and not packed_main_slots:
-        raise ValueError("parallel GLM prefill requires packed main-cache slots")
     if num_prefill_requests and (max_query_len is None or max_query_len <= 0):
         raise ValueError("parallel GLM prefill requires a positive max_query_len")
 
@@ -568,6 +572,7 @@ def update_decode_pools(
             *common_args[:10],
             num_decode_requests,
             *common_args[10:],
+            PACKED_MAIN_SLOTS=packed_main_slots,
             **common_meta,
         )
         _prefill_tail_kernel[(num_prefill_requests,)](

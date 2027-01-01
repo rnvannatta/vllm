@@ -751,6 +751,8 @@ def test_glm53_missing_physical_plan_does_not_mutate_recurrent_cache(
         _project_head_weights=lambda value: torch.zeros((1, 32)),
         scratch=Glm5NextIndexerScratch(1, 1, torch.device("cpu")),
         main_layer_name="attention",
+        pool_cache=None,
+        pool_layer_name=None,
         _index_cache=torch.zeros((1, 64, 132), dtype=torch.uint8),
         _tail=torch.zeros((1, 2, 4, 128)),
         _state_slots=Glm5NextPooledIndexer._state_slots,
@@ -1317,6 +1319,83 @@ def test_glm53_packed_tail_reuses_c4_page_contract() -> None:
     expected_key, expected_scale = _pool_reference(key, gate, ape)
     assert torch.equal(actual_key, expected_key)
     torch.testing.assert_close(actual_scale, expected_scale.reshape(1), rtol=0, atol=0)
+
+
+def test_glm53_standalone_pool_slots_write_without_parent_arithmetic() -> None:
+    """Standalone pool groups consume compressed pool slots directly.
+
+    Decode and parallel prefill must write the same rows the packed
+    parent-slot arithmetic produces; prefill in standalone mode was
+    previously rejected outright.
+    """
+    device = _require_glm_gpu()
+
+    def run(
+        slot_mapping: torch.Tensor,
+        num_decode_requests: int,
+        *,
+        model_block_size: int | None = None,
+        parent_stride_pages: int | None = None,
+    ) -> torch.Tensor:
+        pool = torch.zeros((4, 64, 132), dtype=torch.uint8, device=device)
+        tail = torch.empty((1, 2, 8, 128), dtype=torch.bfloat16, device=device)
+        generator = torch.Generator(device=device).manual_seed(7)
+        key = torch.randn(
+            (8, 128), generator=generator, device=device, dtype=torch.bfloat16
+        )
+        gate = torch.randn(
+            (8, 128), generator=generator, device=device, dtype=torch.bfloat16
+        )
+        ape = torch.randn(
+            (4, 128), generator=generator, device=device, dtype=torch.bfloat16
+        )
+        update_decode_pools(
+            pool,
+            tail,
+            torch.zeros(1, dtype=torch.int32, device=device),
+            torch.tensor([0, 8], dtype=torch.int32, device=device),
+            key,
+            gate,
+            ape,
+            slot_mapping,
+            torch.arange(8, dtype=torch.int64, device=device),
+            1,
+            num_decode_requests=num_decode_requests,
+            max_query_len=8,
+            model_block_size=model_block_size,
+            parent_stride_pages=parent_stride_pages,
+        )
+        return pool
+
+    # Packed parent slots: 8 tokens inside one 512-token page, pools 0 and 1.
+    # The whole cache stays in one C4 page, so parent_stride_pages is 1.
+    packed_pool = run(
+        torch.arange(512, 520, dtype=torch.int64, device=device),
+        1,
+        model_block_size=512,
+        parent_stride_pages=1,
+    )
+    packed_first = _read_cache_entry(packed_pool, 1, 0)
+    packed_second = _read_cache_entry(packed_pool, 1, 1)
+
+    # Standalone compressed slots: only pool-completing tokens carry a row.
+    standalone_slots = torch.full((8,), -1, dtype=torch.int64, device=device)
+    standalone_slots[3] = 0
+    standalone_slots[7] = 1
+    standalone_pool = run(standalone_slots, 1)
+    standalone_first = _read_cache_entry(standalone_pool, 0, 0)
+    standalone_second = _read_cache_entry(standalone_pool, 0, 1)
+    assert torch.equal(standalone_first[0], packed_first[0])
+    assert torch.equal(standalone_first[1], packed_first[1])
+    assert torch.equal(standalone_second[0], packed_second[0])
+
+    # Parallel prefill in standalone mode (compressed pool slots).
+    prefill_slots = torch.full((8,), -1, dtype=torch.int64, device=device)
+    prefill_slots[3] = 0
+    prefill_slots[7] = 64
+    prefill_pool = run(prefill_slots, 0)
+    assert torch.equal(_read_cache_entry(prefill_pool, 0, 0)[0], packed_first[0])
+    assert torch.equal(_read_cache_entry(prefill_pool, 1, 0)[0], packed_second[0])
 
 
 def test_glm53_packed_tail_scores_through_existing_c4_indexer() -> None:

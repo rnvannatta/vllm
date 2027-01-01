@@ -232,6 +232,92 @@ def test_hisparse_rejects_deepseek_v4():
         )
 
 
+def test_hisparse_standalone_pool_group_splits_from_source(monkeypatch):
+    """GLM fused pool split: INDEXER-role specs in their own group become the
+    device-resident pool group; the sparse source group goes host-resident."""
+    monkeypatch.setattr(
+        hisparse_runtime_module.current_platform, "is_cuda_alike", lambda: True
+    )
+    gpu_block_size = 256
+    source_specs = {
+        "model.layers.0.self_attn": MLAAttentionSpec(
+            block_size=gpu_block_size,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            state_content_bytes=528,
+            is_index_group_leader=True,
+        ),
+    }
+    pool_specs = {
+        "model.layers.0.self_attn.indexer.pool_cache": MLAAttentionSpec(
+            block_size=gpu_block_size,
+            num_kv_heads=1,
+            head_size=132,
+            dtype=torch.uint8,
+            state_content_bytes=132,
+            tokens_per_state=4,
+            cache_role=SparseCacheRole.INDEXER,
+        ),
+    }
+    source_spec = UniformTypeKVCacheSpecs.from_specs(source_specs)
+    pool_spec = UniformTypeKVCacheSpecs.from_specs(pool_specs)
+    assert source_spec is not None and pool_spec is not None
+    groups = [
+        KVCacheGroupSpec(list(source_specs), source_spec),
+        KVCacheGroupSpec(list(pool_specs), pool_spec),
+    ]
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(index_topk=2048),
+            max_model_len=gpu_block_size,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            world_size=1,
+            distributed_executor_backend="mp",
+            nnodes_within_dp=1,
+        ),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=7,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+        ),
+    )
+    assert get_hisparse_gpu_memory_usage(config, groups) == (
+        pool_specs["model.layers.0.self_attn.indexer.pool_cache"].max_memory_usage_bytes(
+            config
+        )
+    )
+
+    monkeypatch.setattr(kv_cache_utils, "get_hisparse_host_pool_bytes", lambda _: 2**30)
+    cache_config = kv_cache_utils.get_kv_cache_config_from_groups(
+        config, groups, available_memory=2**30
+    )
+    host_group, pool_group, *auxiliary_groups = cache_config.kv_cache_groups
+    assert set(host_group.layer_names) == {"model.layers.0.self_attn"}
+    assert host_group.host_resident
+    assert set(pool_group.layer_names) == {
+        "model.layers.0.self_attn.indexer.pool_cache"
+    }
+    assert not pool_group.host_resident
+    # Hot/resident groups carry the SOURCE layer names, not the pool's.
+    auxiliary_names = {
+        name for group in auxiliary_groups for name in group.layer_names
+    }
+    assert any(name.endswith(".hisparse_hot") for name in auxiliary_names)
+    assert not any("pool_cache" in name for name in auxiliary_names)
+    for tensor in cache_config.kv_cache_tensors:
+        if tensor.host_resident:
+            assert set(tensor.layers) == {"model.layers.0.self_attn"}
+        else:
+            assert "model.layers.0.self_attn" not in tensor.layers
+
+
 @pytest.fixture(autouse=True)
 def _auto_init_hash_fn(request):
     hash_fn: Callable
