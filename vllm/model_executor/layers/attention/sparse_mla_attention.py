@@ -409,7 +409,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             if self.vllm_config.attention_config.hisparse_config is not None:
                 import os
 
-                if os.environ.get("HISPARSE_SYNC_DEBUG") == "1":
+                if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+                    torch.cuda.is_current_stream_capturing()
+                ):
                     torch.cuda.synchronize()
                     print("HISPARSE_SYNC before staging plan ok", flush=True)
                 prefill_seq_lens_cpu = seq_lens_cpu[

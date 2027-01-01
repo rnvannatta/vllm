@@ -63,7 +63,9 @@ def _hisparse_sync_debug(tag: str) -> None:
     """
     import os
 
-    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1":
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    ):
         torch.cuda.synchronize()
         print(f"HISPARSE_SYNC {tag} ok", flush=True)
 

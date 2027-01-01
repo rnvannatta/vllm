@@ -571,7 +571,9 @@ def build_hisparse_prefill_staging_plan(
     new_bt_storage.scatter_(0, scatter_positions, remapped)
     import os
 
-    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1":
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+        torch.cuda.is_current_stream_capturing()
+    ):
         torch.cuda.synchronize()
         print("HISPARSE_SYNC after staging scatter ok", flush=True)
     new_bt = new_bt_storage[:-1].view_as(block_table)
@@ -1153,7 +1155,11 @@ class HiSparseCacheHandle:
             self.submit_layer_mirror is not None
             and not self.decode_batch
             and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
+            and not torch.cuda.is_current_stream_capturing()
         ):
+            # Piecewise capture still records the eager mirror enqueue, and
+            # the mirror drains staging with an event synchronize, which is
+            # illegal inside a capture. Warmup writes are dummy anyway.
             self.submit_layer_mirror()
 
     def bind_cache(
