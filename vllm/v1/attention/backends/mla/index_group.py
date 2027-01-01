@@ -341,11 +341,13 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                     else:
                         step_indices = step_result
                     physical_topk_indices.index_copy_(0, output_indices, step_indices)
+                    _hisparse_sync_debug("convert loop index_copy ok")
             physical_topk_indices = physical_topk_indices[:num_tokens]
             if return_valid_counts:
                 return physical_topk_indices, valid_topk_counts[:num_tokens]
             return physical_topk_indices
 
+        _hisparse_sync_debug("convert decode_query_len path entered")
         assert num_tokens == num_decodes * decode_query_len
         logical_topk_by_request = logical_topk_indices.view(
             num_decodes, decode_query_len, -1

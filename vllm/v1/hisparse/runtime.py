@@ -540,6 +540,18 @@ class HiSparsePrefillStagingPlan:
         self.gpu_row_ids = torch.where(hit, gpu_rows, -1).reshape(1, -1).to(torch.int32)
         self.miss_mask = ((self.gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
         self.gpu_source_key = source_key
+        _hisparse_sync_debug("ensure_gpu_sources ok")
+
+
+def _hisparse_sync_debug(tag: str) -> None:
+    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
+    import os
+
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+        torch.cuda.is_current_stream_capturing()
+    ):
+        torch.cuda.synchronize()
+        print(f"HISPARSE_SYNC {tag} ok", flush=True)
 
 
 def build_hisparse_prefill_staging_plan(
@@ -856,6 +868,7 @@ class HiSparseRuntime:
             -1,
         )
         device_global_indices.index_copy_(0, state_indices, active_indices)
+        _hisparse_sync_debug("invalidate_sorted_slots ok")
 
     def invalidate_written_slots(
         self,
