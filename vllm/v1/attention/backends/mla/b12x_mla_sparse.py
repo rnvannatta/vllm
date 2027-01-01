@@ -1648,21 +1648,43 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
             from b12x.preparation import PreparedCall
             from torch._subclasses.fake_tensor import FakeTensorMode
 
+            # The declaration retains tensor formats for compilation, but the
+            # materialized state writes into the declared cache during warmup
+            # (prepare_writer saves/restores its page zero), so it must be a
+            # real CUDA tensor. Under HiSparse the bound source cache is
+            # host-resident and the write target is the resident slab.
+            declared_kv_cache = self._bound_kv_cache
+            if declared_kv_cache.device.type != "cuda":
+                resident = None
+                hisparse_group = getattr(self, "_hisparse_group", None)
+                caches = getattr(hisparse_group, "caches", None)
+                if caches:
+                    view = caches[self.index_group_index].view
+                    resident = view.cache if view is not None else None
+                if resident is not None and resident.device.type == "cuda":
+                    declared_kv_cache = resident
+                else:
+                    declared_kv_cache = torch.empty(
+                        (2, int(self._bound_kv_cache.shape[1]), int(self._bound_kv_cache.shape[2])),
+                        dtype=self._bound_kv_cache.dtype,
+                        device=self.topk_indices_buffer.device,
+                    )
+            kv_cache_device = declared_kv_cache.device
             # The declaration retains tensor formats for compilation, not
             # live inputs. Allocate execution probes only inside each call.
             with FakeTensorMode():
                 kv_probe = torch.empty(
                     (self._max_tokens, self.kv_lora_rank),
                     dtype=torch.bfloat16,
-                    device=self._bound_kv_cache.device,
+                    device=kv_cache_device,
                 )
                 ignored_slots = torch.empty(
                     (self._max_tokens,),
                     dtype=torch.int64,
-                    device=self._bound_kv_cache.device,
+                    device=kv_cache_device,
                 )
             writer_plan = self._module.plan_cache_writer(
-                kv_probe, self._bound_kv_cache, ignored_slots
+                kv_probe, declared_kv_cache, ignored_slots
             )
             self._cache_writer_plan = writer_plan
 
