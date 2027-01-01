@@ -533,6 +533,18 @@ def _map_global_topk_to_gathered_ckv(
     )
 
 
+def _hisparse_sync_debug(tag: str) -> None:
+    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
+    import os
+
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+        torch.cuda.is_current_stream_capturing()
+    ):
+        torch.cuda.synchronize()
+        print(f"HISPARSE_SYNC {tag} ok", flush=True)
+
+
+
 class B12xMLASparseBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -2515,18 +2527,6 @@ class B12xMLASparseImpl(SparseMLACommonImpl[B12xMLASparseMetadata]):
             assert lse is not None
             return output, lse
         return output, None
-
-
-
-def _hisparse_sync_debug(tag: str) -> None:
-    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
-    import os
-
-    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
-        torch.cuda.is_current_stream_capturing()
-    ):
-        torch.cuda.synchronize()
-        print(f"HISPARSE_SYNC {tag} ok", flush=True)
 
     def _hisparse_run_rows(
         self,
