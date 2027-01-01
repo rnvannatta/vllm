@@ -736,12 +736,12 @@ class EngineArgs:
     max_parallel_prefills: MaxParallelPrefills = SchedulerConfig.max_parallel_prefills
     prefill_policy: PrefillPolicy = SchedulerConfig.prefill_policy
     decode_refill_target: DecodeRefillTarget = SchedulerConfig.decode_refill_target
-    prefill_ladder: bool = SchedulerConfig.prefill_ladder
-    prefill_ladder_k: int = SchedulerConfig.prefill_ladder_k
-    prefill_ladder_allowance: int = SchedulerConfig.prefill_ladder_allowance
-    prefill_ladder_oldest_period: int = SchedulerConfig.prefill_ladder_oldest_period
-    prefill_ladder_big_tokens: int = SchedulerConfig.prefill_ladder_big_tokens
-    prefill_ladder_pack: bool = SchedulerConfig.prefill_ladder_pack
+    bandaid_scheduler: bool = SchedulerConfig.bandaid_scheduler
+    bandaid_rip_threshold: int = SchedulerConfig.bandaid_rip_threshold
+    bandaid_rip_tokens: int = SchedulerConfig.bandaid_rip_tokens
+    bandaid_period: int = SchedulerConfig.bandaid_period
+    bandaid_peel_tokens: int = SchedulerConfig.bandaid_peel_tokens
+    bandaid_pack_decode: bool = SchedulerConfig.bandaid_pack_decode
 
     watermark: float = SchedulerConfig.watermark
 
@@ -1786,17 +1786,17 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--decode-refill-target", **decode_refill_target_kwargs
         )
-        for ladder_flag in (
-            "prefill_ladder",
-            "prefill_ladder_k",
-            "prefill_ladder_allowance",
-            "prefill_ladder_oldest_period",
-            "prefill_ladder_big_tokens",
-            "prefill_ladder_pack",
+        for bandaid_flag in (
+            "bandaid_scheduler",
+            "bandaid_rip_threshold",
+            "bandaid_rip_tokens",
+            "bandaid_period",
+            "bandaid_peel_tokens",
+            "bandaid_pack_decode",
         ):
             scheduler_group.add_argument(
-                "--" + ladder_flag.replace("_", "-"),
-                **scheduler_kwargs[ladder_flag],
+                "--" + bandaid_flag.replace("_", "-"),
+                **scheduler_kwargs[bandaid_flag],
             )
         scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
@@ -2656,12 +2656,12 @@ class EngineArgs:
             max_parallel_prefills=self.max_parallel_prefills,
             prefill_policy=self.prefill_policy,
             decode_refill_target=self.decode_refill_target,
-            prefill_ladder=self.prefill_ladder,
-            prefill_ladder_k=self.prefill_ladder_k,
-            prefill_ladder_allowance=self.prefill_ladder_allowance,
-            prefill_ladder_oldest_period=self.prefill_ladder_oldest_period,
-            prefill_ladder_big_tokens=self.prefill_ladder_big_tokens,
-            prefill_ladder_pack=self.prefill_ladder_pack,
+            bandaid_scheduler=self.bandaid_scheduler,
+            bandaid_rip_threshold=self.bandaid_rip_threshold,
+            bandaid_rip_tokens=self.bandaid_rip_tokens,
+            bandaid_period=self.bandaid_period,
+            bandaid_peel_tokens=self.bandaid_peel_tokens,
+            bandaid_pack_decode=self.bandaid_pack_decode,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             stream_interval=self.stream_interval,

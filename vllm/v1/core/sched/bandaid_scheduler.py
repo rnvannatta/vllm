@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Prefill ladder: classify prefill by cost per step, not by kind.
+"""Bandaid scheduler: classify prefill by cost per step, not by kind.
 
 The deployed scheduler splits a step by kind -- `is_prefill_chunk` means "has
 prompt tokens left" -- so a 50-token tail and a 33.9k chunk pay the same
@@ -9,10 +9,11 @@ step is a hole in every decode stream, and at 6.5k prefill tokens/sec a 4096
 token hole is ~630 ms against a ~48 ms decode step.
 
 This controller replaces that cut with two classes measured in the only
-currency that matters, the tokens still to compute:
+currency that matters, the tokens still to compute. Little bandaids are ripped
+off, big bandaids are peeled off:
 
-  little  0 < remaining <= little_tokens   rides the decode step
-  big     remaining > little_tokens        gets a dedicated slot, 1 in N steps
+  rip     0 < remaining <= rip_threshold   ripped off: rides the decode step
+  peel    remaining > rip_threshold        peeled off: a dedicated slot, 1 in N
   decode  remaining == 0                   the ordinary decode batch
 
 Every step is one of five modes, chosen by step-counter arithmetic alone; no
@@ -20,12 +21,12 @@ clock is read, because the hardware is fixed and the rates are constants.
 
   decode_only  nothing is prefilling
   free         nothing is decoding, so prefill gets the whole budget
-  oldest       the 1-in-N guarantee: the oldest pending prefill, then decodes
-  little       decodes, then little prefills, shortest remaining first
-  quiet        decodes only; big prefill deliberately waits for its slot
+  peel         the 1-in-N guarantee: the oldest pending prefill, then decodes
+  rip          decodes, then rip prefills, shortest remaining first
+  quiet        decodes only; peel prefill deliberately waits for its slot
 
-`quiet` is the design: the N-1 non-oldest slots serve little work only, so big
-prefill cannot take decode time away, and when no little work is queued those
+`quiet` is the design: the N-1 non-peel slots serve rip work only, so peel
+prefill cannot take decode time away, and when no rip work is queued those
 slots do no prefill at all. `free` is the bypass -- with nothing decoding there
 is nothing to protect.
 
@@ -33,10 +34,10 @@ Two knobs bound a step's prefill work. `step_tokens` caps the prefill tokens
 the whole step may schedule; `request_tokens` caps one request's bite. Both are
 None for "no cap beyond the scheduler's own token budget".
 
-`pack` decides whether little prefill shares a step with the decodes or gets
-its own, alternating step. The order and the allowance are identical either
-way, which is what makes the comparison a measurement of mixing rather than of
-policy. See docs/PREFILL_NAKBA.md in the patuxent tree.
+`pack_decode` decides whether rip prefill shares a step with the decodes or
+gets its own, alternating step. The order and the rip_tokens cap are identical
+either way, which is what makes the comparison a measurement of mixing rather
+than of policy. See docs/PREFILL_NAKBA.md in the patuxent tree.
 """
 
 from collections.abc import Callable, Iterable
@@ -46,8 +47,8 @@ from typing import Literal
 
 from vllm.v1.request import Request
 
-LadderMode = Literal["decode_only", "free", "oldest", "little", "quiet"]
-PrefillClass = Literal["decode", "little", "big"]
+BandaidMode = Literal["decode_only", "free", "peel", "rip", "quiet"]
+BandaidClass = Literal["decode", "rip", "peel"]
 
 LocalPrefillPredicate = Callable[[Request], bool]
 RunnableDecodePredicate = Callable[[Request], bool]
@@ -58,21 +59,21 @@ def remaining_prefill(request: Request) -> int:
     return max(request.num_tokens - request.num_computed_tokens, 0)
 
 
-def prefill_class(request: Request, little_tokens: int) -> PrefillClass:
+def bandaid_class(request: Request, rip_threshold: int) -> BandaidClass:
     """Classify one request by the work it has left, not by how it started."""
     remaining = remaining_prefill(request)
     if remaining <= 0:
         return "decode"
-    if remaining <= little_tokens:
-        return "little"
-    return "big"
+    if remaining <= rip_threshold:
+        return "rip"
+    return "peel"
 
 
 @dataclass
-class LadderStep:
-    """One step's ladder decision."""
+class BandaidStep:
+    """One step's bandaid decision."""
 
-    mode: LadderMode
+    mode: BandaidMode
     order: list[str] = field(default_factory=list)
     step_tokens: int | None = None
     request_tokens: int | None = None
@@ -94,16 +95,16 @@ class LadderStep:
 
 
 @dataclass
-class PrefillLadder:
+class BandaidScheduler:
     """Step-local two-class prefill scheduling."""
 
-    little_tokens: int
-    allowance: int
-    oldest_period: int
-    big_tokens: int
-    pack: bool
-    little_latch: bool = False
-    last_step: LadderStep | None = None
+    rip_threshold: int
+    rip_tokens: int
+    period: int
+    peel_tokens: int
+    pack_decode: bool
+    rip_latch: bool = False
+    last_step: BandaidStep | None = None
     mode_counts: dict[str, int] = field(default_factory=dict)
 
     def _step_tokens(self, configured: int) -> int | None:
@@ -120,7 +121,7 @@ class PrefillLadder:
         admission_open: bool,
         is_local_prefill: LocalPrefillPredicate,
         is_runnable_decode: RunnableDecodePredicate,
-    ) -> LadderStep:
+    ) -> BandaidStep:
         """Choose the step's mode and the order its requests are served in."""
         decodes: list[Request] = []
         prefill: list[Request] = []
@@ -145,23 +146,23 @@ class PrefillLadder:
                 else:
                     housekeeping.append(request.request_id)
 
-        little = [r for r in prefill if remaining_prefill(r) <= self.little_tokens]
-        period = max(self.oldest_period, 1)
+        rip = [r for r in prefill if remaining_prefill(r) <= self.rip_threshold]
+        period = max(self.period, 1)
         if not prefill:
-            mode: LadderMode = "decode_only"
+            mode: BandaidMode = "decode_only"
         elif not has_runnable_decode:
             # Nothing to protect: an idle GPU must not crawl at the duty cycle.
             mode = "free"
         elif current_step % period == 0:
-            mode = "oldest"
-        elif little:
-            mode = "little"
+            mode = "peel"
+        elif rip:
+            mode = "rip"
         else:
-            # The guarantee: the N-1 non-oldest slots do no big prefill at all.
+            # The guarantee: the N-1 non-peel slots do no peel prefill at all.
             mode = "quiet"
 
-        if mode != "little":
-            self.little_latch = False
+        if mode != "rip":
+            self.rip_latch = False
 
         order: list[str]
         step_tokens: int | None
@@ -173,33 +174,33 @@ class PrefillLadder:
         elif mode == "free":
             order = [r.request_id for r in _sjf(prefill)]
             step_tokens = None
-            request_tokens = self._step_tokens(self.big_tokens)
-        elif mode == "oldest":
+            request_tokens = self._step_tokens(self.peel_tokens)
+        elif mode == "peel":
             oldest = min(prefill, key=lambda r: (r.arrival_time, r.request_id))
             oldest_id = oldest.request_id
             order = [oldest_id]
             order.extend(r.request_id for r in _fcfs(decodes))
-            step_tokens = self._step_tokens(self.big_tokens)
+            step_tokens = self._step_tokens(self.peel_tokens)
             request_tokens = step_tokens
-        elif mode == "little":
-            if self.pack:
+        elif mode == "rip":
+            if self.pack_decode:
                 order = [r.request_id for r in _fcfs(decodes)]
-                order.extend(r.request_id for r in _sjf(little))
-            elif self.little_latch:
+                order.extend(r.request_id for r in _sjf(rip))
+            elif self.rip_latch:
                 # Second half of the pair: the decodes alone.
                 order = [r.request_id for r in _fcfs(decodes)]
-                self.little_latch = False
+                self.rip_latch = False
             else:
-                # First half of the pair: little prefill alone.
-                order = [r.request_id for r in _sjf(little)]
-                self.little_latch = True
-            step_tokens = self._step_tokens(self.allowance)
+                # First half of the pair: rip prefill alone.
+                order = [r.request_id for r in _sjf(rip)]
+                self.rip_latch = True
+            step_tokens = self._step_tokens(self.rip_tokens)
             request_tokens = step_tokens
         else:
             order = [r.request_id for r in _fcfs(decodes)]
             step_tokens, request_tokens = 0, 0
 
-        step = LadderStep(
+        step = BandaidStep(
             mode=mode,
             order=[*housekeeping, *order],
             step_tokens=step_tokens,
@@ -210,7 +211,7 @@ class PrefillLadder:
         self.mode_counts[mode] = self.mode_counts.get(mode, 0) + 1
         return step
 
-    def defers_prefill(self, step: LadderStep) -> bool:
+    def defers_prefill(self, step: BandaidStep) -> bool:
         """Whether this step schedules no prefill work at all."""
         return step.mode in ("decode_only", "quiet")
 
