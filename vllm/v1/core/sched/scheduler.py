@@ -426,11 +426,11 @@ class Scheduler(SchedulerInterface):
         # SchedulerConfig rejects enabling both, so only one of them is built.
         self.bandaid_scheduler = (
             BandaidScheduler(
-                little_tokens=self.scheduler_config.bandaid_rip_threshold,
-                allowance=self.scheduler_config.bandaid_rip_tokens,
-                oldest_period=self.scheduler_config.bandaid_period,
-                big_tokens=self.scheduler_config.bandaid_peel_tokens,
-                pack=self.scheduler_config.bandaid_pack_decode,
+                rip_threshold=self.scheduler_config.bandaid_rip_threshold,
+                rip_tokens=self.scheduler_config.bandaid_rip_tokens,
+                period=self.scheduler_config.bandaid_period,
+                peel_tokens=self.scheduler_config.bandaid_peel_tokens,
+                pack_decode=self.scheduler_config.bandaid_pack_decode,
             )
             if self.scheduler_config.bandaid_scheduler
             else None
