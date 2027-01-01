@@ -40,6 +40,18 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
+def _hisparse_sync_debug(tag: str) -> None:
+    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
+    import os
+
+    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
+        torch.cuda.is_current_stream_capturing()
+    ):
+        torch.cuda.synchronize()
+        print(f"HISPARSE_SYNC {tag} ok", flush=True)
+
+
+
 class _DMADescriptors(NamedTuple):
     src: torch.Tensor
     dst: torch.Tensor
@@ -677,15 +689,6 @@ class HiSparseConnectorWorker:
 
 
 
-def _hisparse_sync_debug(tag: str) -> None:
-    """Sync probe for device-side assert isolation (HISPARSE_SYNC_DEBUG=1)."""
-    import os
-
-    if os.environ.get("HISPARSE_SYNC_DEBUG") == "1" and not (
-        torch.cuda.is_current_stream_capturing()
-    ):
-        torch.cuda.synchronize()
-        print(f"HISPARSE_SYNC {tag} ok", flush=True)
 
     def _enqueue_layer_mirror(self, layer_index: int) -> None:
         handle = self.cache_handles[layer_index]
