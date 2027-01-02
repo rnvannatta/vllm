@@ -4999,7 +4999,11 @@ def test_can_fit_full_sequence_full_attention_still_gates_oversized():
 
 def test_can_fit_full_sequence_hisparse_caps_resident_pages():
     manager = make_hisparse_kv_cache_manager(
-        num_blocks=11,
+        # 1 null + 8 indexer + 6 resident: the resident bound is the
+        # transient working set (two in-flight windows plus a drain
+        # boundary = 6 pages at max_in_flight 2 blocks), not the 8-block
+        # context, so the 8-block request fits a 15-block pool.
+        num_blocks=15,
         host_num_blocks=9,
         max_model_len=8 * HISPARSE_BLOCK_SIZE,
         max_in_flight_tokens=2 * HISPARSE_BLOCK_SIZE,
@@ -5010,6 +5014,20 @@ def test_can_fit_full_sequence_hisparse_caps_resident_pages():
         HISPARSE_BLOCK_SIZE,
         sha256,
     )
+
+    resident_spec = get_hisparse_coordinator(
+        manager
+    ).resident_managers[0].kv_cache_spec
+    assert resident_spec.max_admission_blocks_per_request(
+        max_in_flight_tokens=2 * HISPARSE_BLOCK_SIZE,
+        max_model_len=8 * HISPARSE_BLOCK_SIZE,
+    ) == 6
+    assert resident_spec.max_memory_usage_bytes(
+        SimpleNamespace(
+            max_in_flight_tokens=2 * HISPARSE_BLOCK_SIZE,
+            model_config=SimpleNamespace(max_model_len=8 * HISPARSE_BLOCK_SIZE),
+        )
+    ) == 6 * resident_spec.page_size_bytes
 
     assert (
         manager.allocate_slots(

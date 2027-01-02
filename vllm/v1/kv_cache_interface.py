@@ -470,16 +470,36 @@ class HiSparseResidentSpec(KVCacheSpec):
     def page_size_bytes(self) -> int:
         return self.page_size
 
+    def resident_working_set_blocks(
+        self, max_in_flight_tokens: int, max_model_len: int
+    ) -> int:
+        """Live resident pages per request, in blocks.
+
+        Resident pages are a write-back cache of the host tier: the
+        coordinator unpins a page once its eager host mirror is durable, so
+        live residency is the not-yet-mirrored tail — the current step's
+        pages plus the previous step's still-draining mirror — and does not
+        grow with context. Single source of truth for the startup pool sizer
+        (`max_memory_usage_bytes`) and the admission gate, mirroring the
+        sliding-window spec's pattern. If the eager mirror is disabled the
+        bound is optimistic; the pool then resolves pressure through the
+        transition watermark and preemption, never through stale residency.
+        """
+        num_tokens = min(2 * max_in_flight_tokens + self.block_size, max_model_len)
+        # +1 for a page boundary: a chunk may open a new page before the
+        # previous one's mirror drains.
+        return cdiv(num_tokens, self.block_size) + 1
+
     def max_admission_blocks_per_request(
         self, max_in_flight_tokens: int, max_model_len: int
     ) -> int:
-        num_tokens = min(max_in_flight_tokens, max_model_len)
-        return cdiv(num_tokens, self.block_size)
+        return self.resident_working_set_blocks(max_in_flight_tokens, max_model_len)
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        return cdiv(vllm_config.model_config.max_model_len, self.block_size) * (
-            self.page_size
-        )
+        return self.resident_working_set_blocks(
+            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+            max_model_len=vllm_config.model_config.max_model_len,
+        ) * self.page_size
 
     @property
     def has_layer_views(self) -> bool:

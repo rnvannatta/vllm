@@ -471,7 +471,13 @@ class Glm5NextPooledIndexer(nn.Module):
         self._index_cache = index_cache
         self._parent_table_width = parent_table_width
         self._subpages_per_parent = subpages_per_parent
-        self._parent_stride_pages = 1
+        # The standalone pool is a dense run of C4 pages: a manager block
+        # spans `subpages_per_parent` of them, so the expansion's virtual id
+        # is parent * subpages + child — the same parent-stride formula the
+        # fused view uses with the main cache's page stride (1632 there).
+        # A stride of 1 scrambles selection into pages [b, b+8) of block b
+        # for any block id b: valid rows, wrong spans.
+        self._parent_stride_pages = subpages_per_parent
         self.indexer_op.set_b12x_index_cache(
             index_cache,
             num_q_heads=_INDEX_HEADS,

@@ -34,6 +34,15 @@ logger = init_logger(__name__)
 HISPARSE_HOT_SUFFIX = ".hisparse_hot"
 HISPARSE_RESIDENT_SUFFIX = ".hisparse_resident"
 
+# Width bound for uniform non-hisparse-role cache groups. Every device
+# group draws block ids from one pool whose per-block charge is the largest
+# group's page sum, so one group absorbing all same-spec layers (GLM's 34
+# KDA layers) inflates the charge to its own sum and starves every other
+# group. Six layers per subgroup reproduces the fused world's validated
+# [6,6,6,6,5,5,12] geometry; revisit alongside the page-homogenization
+# round (docs/HISPARSE_PLAN.md, session addendum 2027-01-03).
+_HISPARSE_MAX_UNIFORM_GROUP_LAYERS = 6
+
 
 @dataclass(frozen=True)
 class HiSparseLayout:
@@ -87,8 +96,46 @@ def get_hisparse_kv_cache_groups(
         indexer_group_spec = UniformTypeKVCacheSpecs.from_specs(indexer_specs)
         assert indexer_group_spec is not None
         groups.append(KVCacheGroupSpec(list(indexer_specs), indexer_group_spec))
-    groups.extend(get_kv_cache_groups(vllm_config, other_specs))
+    groups.extend(
+        _split_oversized_uniform_groups(
+            get_kv_cache_groups(vllm_config, other_specs)
+        )
+    )
     return groups
+
+
+def _split_oversized_uniform_groups(
+    groups: list[KVCacheGroupSpec],
+) -> list[KVCacheGroupSpec]:
+    result: list[KVCacheGroupSpec] = []
+    for group in groups:
+        layer_names = list(group.layer_names)
+        if len(layer_names) <= _HISPARSE_MAX_UNIFORM_GROUP_LAYERS:
+            result.append(group)
+            continue
+        spec = group.kv_cache_spec
+        # The scheduler-side grouping attaches the merged spec (e.g.
+        # MambaSpec.merge), whose per-layer shape the group's layers share;
+        # worker-side groups may carry UniformTypeKVCacheSpecs instead.
+        inner = (
+            spec.kv_cache_specs
+            if isinstance(spec, UniformTypeKVCacheSpecs)
+            else {name: spec for name in layer_names}
+        )
+        for start in range(0, len(layer_names), _HISPARSE_MAX_UNIFORM_GROUP_LAYERS):
+            chunk = layer_names[start : start + _HISPARSE_MAX_UNIFORM_GROUP_LAYERS]
+            chunk_spec = inner[chunk[0]].merge([inner[name] for name in chunk])
+            result.append(
+                KVCacheGroupSpec(
+                    chunk,
+                    chunk_spec,
+                    is_eagle_group=group.is_eagle_group,
+                    host_resident=group.host_resident,
+                    enable_kv_transfer=group.enable_kv_transfer,
+                    role=group.role,
+                )
+            )
+    return result
 
 
 def _hisparse_selection_width(vllm_config: VllmConfig) -> int:
